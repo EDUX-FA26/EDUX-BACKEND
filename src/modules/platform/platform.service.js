@@ -151,7 +151,23 @@ const PlatformService = {
       throw err;
     }
 
-    const plan = await platformRepository.createPlan(data);
+    const studentLimit = Number(data.student_limit);
+    if (!Number.isInteger(studentLimit) || studentLimit < 1) {
+      const err = new Error("Hạn mức sinh viên tối đa phải là số nguyên lớn hơn 0");
+      err.status = 400;
+      throw err;
+    }
+
+    if (Number(data.price_monthly) < 0 || Number(data.price_yearly) < 0) {
+      const err = new Error("Giá thuê gói không được âm");
+      err.status = 400;
+      throw err;
+    }
+
+    const plan = await platformRepository.createPlan({
+      ...data,
+      student_limit: studentLimit,
+    });
 
     await platformAuditService.log({
       actorId,
@@ -159,7 +175,7 @@ const PlatformService = {
       action: "CREATE_SUBSCRIPTION_PLAN",
       targetType: "subscription_plan",
       targetId: plan.id,
-      metadata: { name: plan.name, price_monthly: plan.price_monthly },
+      metadata: { name: plan.name, price_monthly: plan.price_monthly, student_limit: plan.student_limit },
       ipAddress,
     });
 
@@ -167,6 +183,24 @@ const PlatformService = {
   },
 
   async updatePlan(id, data, { actorId, ipAddress } = {}) {
+    if (data.student_limit !== undefined) {
+      const studentLimit = Number(data.student_limit);
+      if (!Number.isInteger(studentLimit) || studentLimit < 1) {
+        const err = new Error("Hạn mức sinh viên tối đa phải là số nguyên lớn hơn 0");
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    if (
+      (data.price_monthly !== undefined && Number(data.price_monthly) < 0) ||
+      (data.price_yearly !== undefined && Number(data.price_yearly) < 0)
+    ) {
+      const err = new Error("Giá thuê gói không được âm");
+      err.status = 400;
+      throw err;
+    }
+
     const updated = await platformRepository.updatePlan(id, data);
     if (!updated) {
       const err = new Error("Subscription plan not found");

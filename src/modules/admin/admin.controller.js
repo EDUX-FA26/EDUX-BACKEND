@@ -44,14 +44,16 @@ const AdminController = {
   // GET /api/admin/users
   async getAllUsers(req, res, next) {
     try {
-      const users = await adminService.getAllUsers(
-        req.tenant.schoolId
-      );
+      const [users, quota] = await Promise.all([
+        adminService.getAllUsers(req.tenant.schoolId),
+        adminService.getSubscriptionUsage(req.tenant.schoolId),
+      ]);
 
       return res.status(200).json({
         success: true,
         message: "Lấy danh sách thành viên thành công",
         data: users,
+        quota,
       });
     } catch (error) {
       next(error);
@@ -457,10 +459,15 @@ AdminController.importUsers = async (req, res, next) => {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "Vui lòng đính kèm file Excel hoặc CSV" });
     }
-    return res.status(501).json({
-      success: false,
-      code: "TENANT_IMPORT_NOT_READY",
-      message: "Import người dùng chưa được bật vì luồng hiện tại tạo tài khoản Legacy với mật khẩu mặc định; cần quy trình cấp tài khoản an toàn theo trường.",
+    const result = await adminService.importUsersData(
+      req.file.buffer,
+      req.file.originalname,
+      req.tenant
+    );
+    return res.status(200).json({
+      success: true,
+      message: `Đã import ${result.importedUsers} thành viên vào trường thành công`,
+      data: result,
     });
   } catch (error) {
     next(error);

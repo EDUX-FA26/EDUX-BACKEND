@@ -192,6 +192,8 @@ app.use((err, req, res, next) => {
 
   res.status(err.status || 500).json({
     success: false,
+    ...(err.code ? { code: err.code } : {}),
+    ...(err.details ? { details: err.details } : {}),
     message: err.message || "Internal server error",
   });
 });

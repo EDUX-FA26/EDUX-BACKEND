@@ -29,8 +29,7 @@ function requestError(message, status) {
 router.get("/plans", async (_req, res, next) => {
   try {
     const { rows } = await pool.query(`
-      SELECT id, name, description, price_monthly, price_yearly, student_limit,
-             storage_limit_gb, ai_requests_limit, features
+      SELECT id, name, description, price_monthly, price_yearly, student_limit, features
       FROM public.subscription_plans WHERE is_active = TRUE ORDER BY price_monthly ASC
     `);
     return res.json({ success: true, data: rows });

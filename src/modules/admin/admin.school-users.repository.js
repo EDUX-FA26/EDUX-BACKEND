@@ -5,6 +5,9 @@ const {
   pool,
   withTransaction,
 } = require("../../config/db.config");
+const {
+  assertStudentQuotaAvailable,
+} = require("../schools/schoolSubscription.helper");
 
 function httpError(message, status) {
   return Object.assign(new Error(message), { status });
@@ -208,6 +211,11 @@ async function createSchoolUser({
 
     const role = normalizeSchoolRole(data.role);
     const email = data.email.trim().toLowerCase();
+
+    // Enforce Student-based Subscription Quota BEFORE inserting any student
+    if (role === "student") {
+      await assertStudentQuotaAvailable(client, schoolId, 1);
+    }
 
     const existing = await client.query(
       `
@@ -450,6 +458,10 @@ async function updateSchoolUser({
           );
         }
 
+        if (role === "student" && target.status === "active") {
+          await assertStudentQuotaAvailable(client, schoolId, 1);
+        }
+
         if (
           target.role === "school_admin" &&
           target.status === "active"
@@ -542,8 +554,162 @@ async function updateSchoolUser({
   });
 }
 
+// =============================================
+// BATCH IMPORT USERS INTO TENANT WITH QUOTA CHECK
+// =============================================
+
+async function importSchoolUsers({
+  schoolId,
+  actorUserId,
+  records,
+  defaultPasswordHash,
+}) {
+  return withTransaction(async (client) => {
+    await requireSchoolAdmin(client, schoolId, actorUserId);
+
+    // Count net new student memberships this batch will add before modifying DB
+    const seenNewStudents = new Set();
+    for (const record of records) {
+      const normalizedRole = normalizeSchoolRole(record.role || "student");
+      if (normalizedRole !== "student") continue;
+      const email = record.email.trim().toLowerCase();
+      if (seenNewStudents.has(email)) continue;
+
+      const existingMember = await client.query(
+        `
+        SELECT 1
+        FROM public.users u
+        JOIN public.school_memberships sm
+          ON sm.user_id = u.id AND sm.school_id = $1
+        WHERE LOWER(u.email) = LOWER($2)
+        LIMIT 1
+        `,
+        [schoolId, email]
+      );
+
+      if (!existingMember.rowCount) {
+        seenNewStudents.add(email);
+      }
+    }
+
+    if (seenNewStudents.size > 0) {
+      await assertStudentQuotaAvailable(client, schoolId, seenNewStudents.size);
+    }
+
+    const results = [];
+    const credentials = [];
+    let importedUsers = 0;
+
+    for (const record of records) {
+      const email = record.email.trim().toLowerCase();
+      const role = normalizeSchoolRole(record.role || "student");
+
+      await client.query("SAVEPOINT admin_school_user_import");
+      try {
+        const existingUser = await client.query(
+          `SELECT id, is_active FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+          [email]
+        );
+
+        let userId;
+        let isNewAccount = false;
+
+        if (existingUser.rowCount > 0) {
+          if (!existingUser.rows[0].is_active) {
+            await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
+            await client.query("RELEASE SAVEPOINT admin_school_user_import");
+            results.push({ row: record.rowNumber, email, status: "skipped", reason: "Tài khoản toàn cục đang bị khóa" });
+            continue;
+          }
+          userId = existingUser.rows[0].id;
+        } else {
+          const baseUsername = (record.username || email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g, "");
+          const username = `${baseUsername}_${Math.floor(100 + Math.random() * 900)}`;
+          const created = await client.query(
+            `
+            INSERT INTO public.users (email, username, password_hash, role, is_active, must_change_password)
+            VALUES ($1, $2, $3, 'student', TRUE, TRUE)
+            RETURNING id
+            `,
+            [email, username, defaultPasswordHash]
+          );
+          userId = created.rows[0].id;
+          isNewAccount = true;
+
+          await client.query(
+            `
+            INSERT INTO public.user_profiles (user_id, full_name)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO NOTHING
+            `,
+            [userId, record.full_name]
+          );
+        }
+
+        const membership = await client.query(
+          `SELECT 1 FROM public.school_memberships WHERE school_id = $1 AND user_id = $2 LIMIT 1`,
+          [schoolId, userId]
+        );
+
+        if (membership.rowCount > 0) {
+          await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
+          await client.query("RELEASE SAVEPOINT admin_school_user_import");
+          results.push({ row: record.rowNumber, email, status: "skipped", reason: "Tài khoản đã là thành viên của trường" });
+          continue;
+        }
+
+        await checkSchoolProfileFields(client, {
+          schoolId,
+          userId,
+          studentCode: role === "student" ? (record.student_code || null) : null,
+          staffCode: role === "lecturer" ? (record.staff_code || null) : null,
+          departmentId: record.department_id || null,
+        });
+
+        await client.query(
+          `INSERT INTO public.school_memberships (school_id, user_id, role, status) VALUES ($1, $2, $3, 'active')`,
+          [schoolId, userId, role]
+        );
+
+        await client.query(
+          `
+          INSERT INTO public.school_member_profiles (school_id, user_id, student_code, staff_code, department_id)
+          VALUES ($1, $2, $3, $4, $5)
+          `,
+          [
+            schoolId,
+            userId,
+            role === "student" ? (record.student_code || null) : null,
+            role === "lecturer" ? (record.staff_code || null) : null,
+            record.department_id || null,
+          ]
+        );
+
+        await client.query("RELEASE SAVEPOINT admin_school_user_import");
+        importedUsers++;
+        if (isNewAccount) {
+          credentials.push({ email, role, password: record.defaultPasswordPlain || "Edux@123" });
+        }
+        results.push({ row: record.rowNumber, email, status: "created" });
+      } catch (err) {
+        await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
+        await client.query("RELEASE SAVEPOINT admin_school_user_import");
+        results.push({ row: record.rowNumber, email, status: "skipped", reason: err.message });
+      }
+    }
+
+    return {
+      importedUsers,
+      skippedUsers: results.length - importedUsers,
+      results,
+      credentials,
+    };
+  });
+}
+
 module.exports = {
   createSchoolUser,
   updateSchoolUser,
   findSchoolMemberById,
+  importSchoolUsers,
 };

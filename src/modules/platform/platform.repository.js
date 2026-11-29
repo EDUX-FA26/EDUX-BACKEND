@@ -282,10 +282,10 @@ const PlatformRepository = {
         data.description || "",
         data.price_monthly,
         data.price_yearly,
-        data.student_limit || 500,
-        data.storage_limit_gb || 20,
-        data.ai_requests_limit || 1000,
-        JSON.stringify(data.features || {}),
+        Number(data.student_limit || 500),
+        data.storage_limit_gb !== undefined ? Number(data.storage_limit_gb) : 0,
+        data.ai_requests_limit !== undefined ? Number(data.ai_requests_limit) : 0,
+        JSON.stringify(data.features || []),
         data.is_active ?? true,
       ]
     );
@@ -302,10 +302,10 @@ const PlatformRepository = {
       description: data.description,
       price_monthly: data.price_monthly,
       price_yearly: data.price_yearly,
-      student_limit: data.student_limit,
-      storage_limit_gb: data.storage_limit_gb,
-      ai_requests_limit: data.ai_requests_limit,
-      features: data.features ? JSON.stringify(data.features) : undefined,
+      student_limit: data.student_limit !== undefined ? Number(data.student_limit) : undefined,
+      storage_limit_gb: data.storage_limit_gb !== undefined ? Number(data.storage_limit_gb) : undefined,
+      ai_requests_limit: data.ai_requests_limit !== undefined ? Number(data.ai_requests_limit) : undefined,
+      features: data.features !== undefined ? JSON.stringify(data.features) : undefined,
       is_active: data.is_active,
     })) {
       if (val !== undefined) {
@@ -409,6 +409,7 @@ const PlatformRepository = {
         sub.status AS subscription_status,
         sub.end_date AS subscription_end_date,
         p.name AS plan_name,
+        p.student_limit,
         COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.status = 'active')::int AS total_members,
         COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.role = 'school_admin' AND sm.status = 'active')::int AS admin_count,
         COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.role = 'lecturer' AND sm.status = 'active')::int AS lecturer_count,
@@ -432,7 +433,8 @@ const PlatformRepository = {
         sub.plan_id,
         sub.status,
         sub.end_date,
-        p.name
+        p.name,
+        p.student_limit
       ORDER BY s.created_at DESC
       LIMIT $${params.length - 1} OFFSET $${params.length}
       `,
@@ -785,17 +787,31 @@ const PlatformRepository = {
         s.code AS school_code,
         ss.plan_id,
         p.name AS plan_name,
+        p.student_limit,
         ss.billing_cycle,
         ss.price_snapshot,
         ss.status,
         ss.start_date,
         ss.end_date,
         ss.created_at,
-        ss.updated_at
+        ss.updated_at,
+        COUNT(DISTINCT sm.user_id) FILTER (
+          WHERE sm.role = 'student'
+            AND sm.status = 'active'
+            AND u.is_active = TRUE
+        )::int AS active_students
       FROM public.school_subscriptions ss
       INNER JOIN public.schools s ON s.id = ss.school_id
       INNER JOIN public.subscription_plans p ON p.id = ss.plan_id
+      LEFT JOIN public.school_memberships sm ON sm.school_id = ss.school_id
+      LEFT JOIN public.users u ON u.id = sm.user_id
       ${whereClause}
+      GROUP BY
+        ss.id,
+        s.name,
+        s.code,
+        p.name,
+        p.student_limit
       ORDER BY ss.created_at DESC
       LIMIT $${params.length - 1} OFFSET $${params.length}
       `,

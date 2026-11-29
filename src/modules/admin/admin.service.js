@@ -20,6 +20,8 @@ const schoolAcademicReadRepository = require(
 const schoolClassesRepository = require(
   "./admin.school-classes.repository"
 );
+const { pool } = require("../../config/db.config");
+const { getSchoolSubscriptionUsage } = require("../schools/schoolSubscription.helper");
 const AdminService = {
 
   // 007D-3B — Create user / enroll existing identity
@@ -107,6 +109,10 @@ const AdminService = {
 
   async getAllUsers(schoolId) {
     return adminRepository.getAllUsers(schoolId);
+  },
+
+  async getSubscriptionUsage(schoolId) {
+    return getSchoolSubscriptionUsage(pool, schoolId);
   },
 
   // ============================================
@@ -712,7 +718,11 @@ const AdminService = {
     });
   },
 
-  async importUsersData(fileBuffer, filename) {
+  async importUsersData(fileBuffer, filename, tenant) {
+    if (!tenant?.schoolId || !tenant?.userId) {
+      throw Object.assign(new Error("Thiếu ngữ cảnh trường học"), { status: 400 });
+    }
+
     const workbook = new ExcelJS.Workbook();
     const isZip = fileBuffer.length > 2 && fileBuffer[0] === 0x50 && fileBuffer[1] === 0x4B;
     if (isZip) {
@@ -725,6 +735,9 @@ const AdminService = {
     if (!sheet) {
       throw Object.assign(new Error("File không có worksheet dữ liệu"), { status: 400 });
     }
+
+    const defaultPasswordPlain = "Edux@123";
+    const defaultPasswordHash = await bcrypt.hash(defaultPasswordPlain, 10);
 
     const records = [];
     sheet.eachRow((row, rowNumber) => {
@@ -739,8 +752,9 @@ const AdminService = {
             rowNumber,
             full_name: fullName,
             email,
-            role: ['student', 'lecturer', 'admin'].includes(role) ? role : 'student',
-            student_code: studentCode || null
+            role: ['student', 'lecturer', 'admin', 'school_admin'].includes(role) ? role : 'student',
+            student_code: studentCode || null,
+            defaultPasswordPlain,
           });
         }
       }
@@ -750,7 +764,12 @@ const AdminService = {
       throw Object.assign(new Error("Sheet không có dữ liệu người dùng hợp lệ"), { status: 400 });
     }
 
-    return await adminRepository.processUserListImport(records);
+    return await schoolUsersRepository.importSchoolUsers({
+      schoolId: tenant.schoolId,
+      actorUserId: tenant.userId,
+      records,
+      defaultPasswordHash,
+    });
   },
 };
 

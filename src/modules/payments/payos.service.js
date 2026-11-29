@@ -343,6 +343,227 @@ async function createCheckoutForRegistration({ registrationId, trackingToken }) 
 }
 
 /**
+ * Create PayOS checkout link for an existing school to upgrade or renew its plan.
+ */
+async function createCheckoutForSchoolSubscription({ schoolId, userId, planId, billingCycle }) {
+  if (!schoolId) throw Object.assign(new Error("SCHOOL_ID_REQUIRED"), { status: 400 });
+  if (!planId || !["monthly", "yearly"].includes(billingCycle)) {
+    throw Object.assign(new Error("Gói dịch vụ và chu kỳ thanh toán không hợp lệ"), { status: 400 });
+  }
+
+  const { rows: schoolRows } = await pool.query(
+    `SELECT id, name, code, status FROM public.schools WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+    [schoolId]
+  );
+  if (!schoolRows[0]) {
+    throw Object.assign(new Error("Không tìm thấy trường học"), { status: 404 });
+  }
+  const school = schoolRows[0];
+
+  const { rows: planRows } = await pool.query(
+    `SELECT id, name, price_monthly, price_yearly, student_limit, is_active FROM public.subscription_plans WHERE id = $1 LIMIT 1`,
+    [planId]
+  );
+  const plan = planRows[0];
+  if (!plan || !plan.is_active) {
+    throw Object.assign(new Error("Gói dịch vụ không tồn tại hoặc đã ngừng cung cấp"), { status: 404 });
+  }
+
+  // Enforce student count check before allowing a plan switch
+  const { rows: countRows } = await pool.query(
+    `SELECT COUNT(DISTINCT sm.user_id)::int AS active_students
+     FROM public.school_memberships sm
+     JOIN public.users u ON u.id = sm.user_id
+     WHERE sm.school_id = $1 AND sm.role = 'student' AND sm.status = 'active' AND u.is_active = TRUE`,
+    [schoolId]
+  );
+  const activeStudents = Number(countRows[0]?.active_students || 0);
+  if (plan.student_limit !== null && activeStudents > Number(plan.student_limit)) {
+    throw Object.assign(
+      new Error(`Trường đang quản lý ${activeStudents} sinh viên, vượt quá hạn mức ${plan.student_limit} sinh viên của "${plan.name}". Vui lòng chọn gói lớn hơn.`),
+      { status: 400 }
+    );
+  }
+
+  const { rows: currentSubRows } = await pool.query(
+    `SELECT id, plan_id, status, end_date FROM public.school_subscriptions WHERE school_id = $1 AND status = 'active' LIMIT 1`,
+    [schoolId]
+  );
+  const currentSub = currentSubRows[0] || null;
+  const actionType = currentSub && currentSub.plan_id === plan.id ? "renewal" : "upgrade";
+
+  const amount = Math.round(Number(billingCycle === "yearly" ? plan.price_yearly : plan.price_monthly));
+  const orderCode = generateOrderCode();
+  const prefix = actionType === "renewal" ? "RNW" : "UPG";
+  const description = sanitizeDescription(`${prefix} ${school.code || orderCode}`);
+  const clientUrl = (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "");
+  const returnUrl = `${clientUrl}/admin/profile?payment=return&orderCode=${orderCode}`;
+  const cancelUrl = `${clientUrl}/admin/profile?payment=cancelled&orderCode=${orderCode}`;
+  const expiredAt = Math.floor(Date.now() / 1000) + 15 * 60;
+
+  const response = await payosClient.paymentRequests.create({
+    orderCode,
+    amount,
+    description,
+    returnUrl,
+    cancelUrl,
+    expiredAt,
+  });
+
+  await pool.query(
+    `INSERT INTO public.payment_transactions (
+       school_id, subscription_id, plan_id, amount, payment_method, status,
+       order_reference, transaction_reference, billing_cycle, action_type, requested_by, expires_at
+     ) VALUES (
+       $1, $2, $3, $4, 'payos', 'pending', $5, $6, $7, $8, $9, to_timestamp($10)
+     )`,
+    [
+      schoolId,
+      currentSub?.id || null,
+      plan.id,
+      amount,
+      String(orderCode),
+      response.paymentLinkId,
+      billingCycle,
+      actionType,
+      userId || null,
+      expiredAt,
+    ]
+  );
+
+  return {
+    orderCode: response.orderCode,
+    checkoutUrl: response.checkoutUrl,
+    qrCode: response.qrCode,
+    amount: response.amount,
+    expiredAt,
+    expiresAt: expiredAt,
+    paymentLinkId: response.paymentLinkId,
+    actionType,
+    planId: plan.id,
+    planName: plan.name,
+    billingCycle,
+    description,
+  };
+}
+
+/**
+ * Applies a paid upgrade or renewal transaction atomically to school_subscriptions.
+ */
+async function applySchoolSubscriptionPayment(paymentId, externalClient = null) {
+  const execute = async (client) => {
+    const { rows: payRows } = await client.query(
+      `SELECT pt.*, sp.name AS plan_name, sp.student_limit, sp.price_monthly, sp.price_yearly
+       FROM public.payment_transactions pt
+       JOIN public.subscription_plans sp ON sp.id = pt.plan_id
+       WHERE pt.id = $1
+       FOR UPDATE OF pt`,
+      [paymentId]
+    );
+    const payment = payRows[0];
+    if (!payment) throw new Error("PAYMENT_TRANSACTION_NOT_FOUND");
+    if (payment.status === "success" && payment.subscription_id) {
+      return { alreadyApplied: true, subscriptionId: payment.subscription_id };
+    }
+
+    // Lock the school row
+    await client.query(`SELECT id FROM public.schools WHERE id = $1 FOR UPDATE`, [payment.school_id]);
+
+    const cycle = payment.billing_cycle === "yearly" ? "yearly" : "monthly";
+    const interval = cycle === "yearly" ? "1 year" : "1 month";
+
+    const { rows: activeSubs } = await client.query(
+      `SELECT * FROM public.school_subscriptions WHERE school_id = $1 AND status = 'active' LIMIT 1 FOR UPDATE`,
+      [payment.school_id]
+    );
+    const currentSub = activeSubs[0] || null;
+    const isRenewal = Boolean(
+      currentSub &&
+      currentSub.plan_id === payment.plan_id &&
+      payment.action_type === "renewal"
+    );
+
+    let subscriptionId;
+    let historyAction;
+    let previousEndDate = currentSub?.end_date || null;
+    let newEndDate;
+
+    if (isRenewal) {
+      const { rows: renewedRows } = await client.query(
+        `UPDATE public.school_subscriptions
+         SET billing_cycle = $2,
+             price_snapshot = $3,
+             start_date = COALESCE(start_date, NOW()),
+             end_date = GREATEST(COALESCE(end_date, NOW()), NOW()) + ($4::text)::interval,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, end_date`,
+        [currentSub.id, cycle, payment.amount, interval]
+      );
+      subscriptionId = renewedRows[0].id;
+      newEndDate = renewedRows[0].end_date;
+      historyAction = "renewed";
+    } else {
+      if (currentSub) {
+        await client.query(
+          `UPDATE public.school_subscriptions SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
+          [currentSub.id]
+        );
+      }
+
+      const { rows: insertedRows } = await client.query(
+        `INSERT INTO public.school_subscriptions (
+           school_id, plan_id, billing_cycle, price_snapshot, status, start_date, end_date
+         ) VALUES (
+           $1, $2, $3, $4, 'active', NOW(), NOW() + ($5::text)::interval
+         ) RETURNING id, end_date`,
+        [payment.school_id, payment.plan_id, cycle, payment.amount, interval]
+      );
+      subscriptionId = insertedRows[0].id;
+      newEndDate = insertedRows[0].end_date;
+      historyAction = currentSub ? "upgraded" : "activated";
+    }
+
+    // Ensure school is active (if suspended due to expired contract, restore it)
+    await client.query(
+      `UPDATE public.schools
+       SET status = CASE WHEN status = 'suspended' THEN 'active' ELSE status END,
+           suspended_at = CASE WHEN status = 'suspended' THEN NULL ELSE suspended_at END,
+           suspension_reason = CASE WHEN status = 'suspended' THEN NULL ELSE suspension_reason END,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [payment.school_id]
+    );
+
+    await client.query(
+      `INSERT INTO public.subscription_history (
+         school_id, subscription_id, action, previous_end_date, new_end_date, payment_transaction_id
+       ) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [payment.school_id, subscriptionId, historyAction, previousEndDate, newEndDate, payment.id]
+    );
+
+    await client.query(
+      `UPDATE public.payment_transactions
+       SET subscription_id = $1, status = 'success', paid_at = COALESCE(paid_at, NOW()), updated_at = NOW()
+       WHERE id = $2`,
+      [subscriptionId, payment.id]
+    );
+
+    return {
+      success: true,
+      subscriptionId,
+      action: historyAction,
+      planId: payment.plan_id,
+      planName: payment.plan_name,
+      studentLimit: payment.student_limit,
+      endDate: newEndDate,
+    };
+  };
+
+  return externalClient ? execute(externalClient) : withTransaction(execute);
+}
+
+/**
  * Handle incoming PayOS webhook
  */
 async function handleWebhook(req) {
@@ -366,7 +587,7 @@ async function handleWebhook(req) {
   const { rows } = await pool.query(
     `SELECT pt.*, sr.id AS registration_id
      FROM public.payment_transactions pt
-     LEFT JOIN public.school_registrations sr ON sr.payment_transaction_id = pt.id OR sr.school_id = pt.school_id
+     LEFT JOIN public.school_registrations sr ON sr.payment_transaction_id = pt.id
      WHERE pt.order_reference = $1 OR pt.transaction_reference = $2`,
     [String(orderCode), paymentLinkId]
   );
@@ -384,15 +605,23 @@ async function handleWebhook(req) {
 
   if (code === "00") {
     await withTransaction(async (client) => {
-      await client.query(
-        `UPDATE public.payment_transactions
-         SET status = 'success', paid_at = NOW(), updated_at = NOW()
-         WHERE id = $1`,
-        [payment.id]
-      );
-
       if (payment.registration_id) {
+        await client.query(
+          `UPDATE public.payment_transactions
+           SET status = 'success', paid_at = NOW(), updated_at = NOW()
+           WHERE id = $1`,
+          [payment.id]
+        );
         await provisionSchoolFromRegistration(payment.registration_id, client);
+      } else if (["upgrade", "renewal"].includes(payment.action_type)) {
+        await applySchoolSubscriptionPayment(payment.id, client);
+      } else {
+        await client.query(
+          `UPDATE public.payment_transactions
+           SET status = 'success', paid_at = NOW(), updated_at = NOW()
+           WHERE id = $1`,
+          [payment.id]
+        );
       }
     });
 
@@ -417,7 +646,7 @@ async function checkPaymentStatus(orderCode) {
       const { rows } = await pool.query(
         `SELECT pt.*, sr.id AS registration_id
          FROM public.payment_transactions pt
-         LEFT JOIN public.school_registrations sr ON sr.payment_transaction_id = pt.id OR sr.school_id = pt.school_id
+         LEFT JOIN public.school_registrations sr ON sr.payment_transaction_id = pt.id
          WHERE pt.order_reference = $1`,
         [String(orderCode)]
       );
@@ -425,15 +654,23 @@ async function checkPaymentStatus(orderCode) {
       if (rows[0] && rows[0].status !== "success") {
         const payment = rows[0];
         await withTransaction(async (client) => {
-          await client.query(
-            `UPDATE public.payment_transactions
-             SET status = 'success', paid_at = NOW(), updated_at = NOW()
-             WHERE id = $1`,
-            [payment.id]
-          );
-
           if (payment.registration_id) {
+            await client.query(
+              `UPDATE public.payment_transactions
+               SET status = 'success', paid_at = NOW(), updated_at = NOW()
+               WHERE id = $1`,
+              [payment.id]
+            );
             await provisionSchoolFromRegistration(payment.registration_id, client);
+          } else if (["upgrade", "renewal"].includes(payment.action_type)) {
+            await applySchoolSubscriptionPayment(payment.id, client);
+          } else {
+            await client.query(
+              `UPDATE public.payment_transactions
+               SET status = 'success', paid_at = NOW(), updated_at = NOW()
+               WHERE id = $1`,
+              [payment.id]
+            );
           }
         });
       }
@@ -448,6 +685,8 @@ async function checkPaymentStatus(orderCode) {
 
 module.exports = {
   createCheckoutForRegistration,
+  createCheckoutForSchoolSubscription,
+  applySchoolSubscriptionPayment,
   handleWebhook,
   checkPaymentStatus,
   provisionSchoolFromRegistration,

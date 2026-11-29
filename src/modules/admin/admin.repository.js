@@ -1,5 +1,8 @@
 const bcrypt = require("bcryptjs");
 const { pool, withTransaction } = require("../../config/db.config");
+const {
+  assertStudentQuotaAvailable,
+} = require("../schools/schoolSubscription.helper");
 
 const AdminRepository = {
   /**
@@ -1536,6 +1539,15 @@ const AdminRepository = {
           ),
           { status: 409 }
         );
+      }
+
+      // Enforce student quota when reactivating a suspended student
+      if (
+        status === "active" &&
+        target.role === "student" &&
+        target.status !== "active"
+      ) {
+        await assertStudentQuotaAvailable(client, schoolId, 1);
       }
 
       // Protect the last active School Admin.

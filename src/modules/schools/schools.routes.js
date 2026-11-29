@@ -13,6 +13,8 @@ const {
     authorizeSchoolRoles,
 } = require("../../middlewares/authorizeSchoolRoles");
 const platformService = require("../platform/platform.service");
+const payosService = require("../payments/payos.service");
+const { getSchoolSubscriptionUsage } = require("./schoolSubscription.helper");
 /**
  * Receive the existing JWT middleware through
  * dependency injection. This avoids assuming
@@ -162,30 +164,23 @@ function createSchoolsRouter({ authenticate }) {
 
     router.get("/settings", ...schoolAdminOnly, async (req, res, next) => {
         try {
-            const { rows } = await pool.query(
-                `
-                SELECT s.id, s.code, s.name, s.status, s.setup_completed, s.created_at,
-                       ss.display_name, ss.logo_url, ss.address, ss.contact_email,
-                       ss.contact_phone, ss.description, ss.website,
-                       sub.plan_id, sub.billing_cycle, sub.status AS subscription_status,
-                       sub.start_date AS subscription_start, sub.end_date AS subscription_end,
-                       sub.price_snapshot,
-                       sp.name AS plan_name, sp.student_limit, sp.storage_limit_gb, sp.ai_requests_limit
-                FROM public.schools s
-                LEFT JOIN public.school_settings ss ON ss.school_id = s.id
-                LEFT JOIN LATERAL (
-                    SELECT * FROM public.school_subscriptions 
-                    WHERE school_id = s.id 
-                    ORDER BY created_at DESC 
+            const [{ rows }, usage] = await Promise.all([
+                pool.query(
+                    `
+                    SELECT s.id, s.code, s.name, s.status, s.setup_completed, s.created_at,
+                           ss.display_name, ss.logo_url, ss.address, ss.contact_email,
+                           ss.contact_phone, ss.description, ss.website
+                    FROM public.schools s
+                    LEFT JOIN public.school_settings ss ON ss.school_id = s.id
+                    WHERE s.id = $1 AND s.deleted_at IS NULL
                     LIMIT 1
-                ) sub ON true
-                LEFT JOIN public.subscription_plans sp ON sp.id = sub.plan_id
-                WHERE s.id = $1 AND s.deleted_at IS NULL
-                LIMIT 1
-                `,
-                [req.tenant.schoolId]
-            );
-            return res.json({ success: true, data: rows[0] || null });
+                    `,
+                    [req.tenant.schoolId]
+                ),
+                getSchoolSubscriptionUsage(pool, req.tenant.schoolId),
+            ]);
+            const data = rows[0] ? { ...rows[0], ...usage } : null;
+            return res.json({ success: true, data });
         } catch (error) {
             return next(error);
         }
@@ -243,26 +238,18 @@ function createSchoolsRouter({ authenticate }) {
                     [req.tenant.schoolId, settings.display_name, settings.logo_url, settings.address,
                         settings.contact_email, settings.contact_phone, settings.description, settings.website]
                 );
-                const { rows } = await client.query(
-                    `SELECT s.id, s.code, s.name, s.status, s.setup_completed, s.created_at,
-                            ss.display_name, ss.logo_url, ss.address, ss.contact_email,
-                            ss.contact_phone, ss.description, ss.website,
-                            sub.plan_id, sub.billing_cycle, sub.status AS subscription_status,
-                            sub.start_date AS subscription_start, sub.end_date AS subscription_end,
-                            sub.price_snapshot,
-                            sp.name AS plan_name, sp.student_limit, sp.storage_limit_gb, sp.ai_requests_limit
-                     FROM public.schools s 
-                     LEFT JOIN public.school_settings ss ON ss.school_id = s.id
-                     LEFT JOIN LATERAL (
-                         SELECT * FROM public.school_subscriptions 
-                         WHERE school_id = s.id 
-                         ORDER BY created_at DESC 
-                         LIMIT 1
-                     ) sub ON true
-                     LEFT JOIN public.subscription_plans sp ON sp.id = sub.plan_id
-                     WHERE s.id = $1`, [req.tenant.schoolId]
-                );
-                return rows[0];
+                const [{ rows }, usage] = await Promise.all([
+                    client.query(
+                        `SELECT s.id, s.code, s.name, s.status, s.setup_completed, s.created_at,
+                                ss.display_name, ss.logo_url, ss.address, ss.contact_email,
+                                ss.contact_phone, ss.description, ss.website
+                         FROM public.schools s
+                         LEFT JOIN public.school_settings ss ON ss.school_id = s.id
+                         WHERE s.id = $1`, [req.tenant.schoolId]
+                    ),
+                    getSchoolSubscriptionUsage(client, req.tenant.schoolId),
+                ]);
+                return rows[0] ? { ...rows[0], ...usage } : null;
             });
             return res.json({ success: true, data: result });
         } catch (error) {
@@ -276,6 +263,103 @@ function createSchoolsRouter({ authenticate }) {
     router.patch("/settings", ...schoolAdminOnly, (req, res, next) =>
         saveSettings(req, res, next, { completingSetup: false })
     );
+
+    // ===========================================
+    // SCHOOL BILLING, UPGRADE & RENEWAL (PAYOS)
+    // ===========================================
+
+    router.get("/billing/plans", ...schoolAdminOnly, async (req, res, next) => {
+        try {
+            const [plansRes, usage, historyRes] = await Promise.all([
+                pool.query(
+                    `SELECT id, name, description, price_monthly, price_yearly, student_limit, features
+                     FROM public.subscription_plans
+                     WHERE is_active = TRUE
+                     ORDER BY price_monthly ASC, student_limit ASC`
+                ),
+                getSchoolSubscriptionUsage(pool, req.tenant.schoolId),
+                pool.query(
+                    `SELECT pt.id, pt.plan_id, p.name AS plan_name, pt.amount, pt.status,
+                            pt.order_reference, pt.billing_cycle, pt.action_type, pt.paid_at, pt.created_at
+                     FROM public.payment_transactions pt
+                     LEFT JOIN public.subscription_plans p ON p.id = pt.plan_id
+                     WHERE pt.school_id = $1
+                     ORDER BY pt.created_at DESC
+                     LIMIT 10`,
+                    [req.tenant.schoolId]
+                ),
+            ]);
+
+            return res.json({
+                success: true,
+                data: {
+                    plans: plansRes.rows,
+                    usage,
+                    transactions: historyRes.rows,
+                },
+            });
+        } catch (error) {
+            return next(error);
+        }
+    });
+
+    router.post("/billing/checkout", ...schoolAdminOnly, async (req, res, next) => {
+        try {
+            const result = await payosService.createCheckoutForSchoolSubscription({
+                schoolId: req.tenant.schoolId,
+                userId: req.tenant.userId,
+                planId: req.body?.plan_id,
+                billingCycle: req.body?.billing_cycle || "monthly",
+            });
+            return res.status(201).json({ success: true, data: result });
+        } catch (error) {
+            return next(error);
+        }
+    });
+
+    router.get("/billing/status/:orderCode", ...schoolAdminOnly, async (req, res, next) => {
+        try {
+            const { orderCode } = req.params;
+            const { rows: ownRows } = await pool.query(
+                `SELECT id, status, plan_id, action_type, billing_cycle, amount, paid_at
+                 FROM public.payment_transactions
+                 WHERE school_id = $1 AND order_reference = $2
+                 LIMIT 1`,
+                [req.tenant.schoolId, String(orderCode)]
+            );
+            if (!ownRows[0]) {
+                return res.status(404).json({ success: false, message: "Không tìm thấy giao dịch của trường" });
+            }
+
+            let payosInfo = null;
+            try {
+                payosInfo = await payosService.checkPaymentStatus(orderCode);
+            } catch {
+                // Non-blocking fallback to DB status if PayOS query errors temporarily
+            }
+
+            const [refreshedTx, usage] = await Promise.all([
+                pool.query(
+                    `SELECT id, status, plan_id, action_type, billing_cycle, amount, paid_at
+                     FROM public.payment_transactions
+                     WHERE id = $1 LIMIT 1`,
+                    [ownRows[0].id]
+                ),
+                getSchoolSubscriptionUsage(pool, req.tenant.schoolId),
+            ]);
+
+            return res.json({
+                success: true,
+                data: {
+                    transaction: refreshedTx.rows[0],
+                    payos_status: payosInfo?.status || null,
+                    usage,
+                },
+            });
+        } catch (error) {
+            return next(error);
+        }
+    });
 
     return router;
 }
