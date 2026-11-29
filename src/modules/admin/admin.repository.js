@@ -312,6 +312,10 @@ const AdminRepository = {
   },
 
   async findUsersByPlatformTarget(target) {
+    if (target === "manager") {
+      const { rows } = await pool.query("SELECT DISTINCT u.id, u.email, up.full_name FROM public.users u LEFT JOIN public.user_profiles up ON up.user_id = u.id LEFT JOIN public.platform_admins pa ON pa.user_id = u.id AND pa.is_active = TRUE WHERE u.is_active = TRUE AND COALESCE(pa.role, CASE WHEN u.role IN ('manager', 'superadmin') THEN u.role END) = 'manager' ORDER BY u.id");
+      return rows;
+    }
     let query = `
       SELECT DISTINCT u.id, u.email, up.full_name
       FROM public.users u

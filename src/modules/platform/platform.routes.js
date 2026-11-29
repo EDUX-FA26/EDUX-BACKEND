@@ -2,6 +2,8 @@
 "use strict";
 
 const express = require("express");
+const { z } = require("zod");
+const platformNotifications = require("./platformNotifications.routes");
 
 const {
   pool,
@@ -56,6 +58,7 @@ function createPlatformRouter({ authenticate }) {
   // Verify Super Admin permissions
   // =========================================
 
+  router.use("/notifications", platformNotifications);
   router.get("/me", platformController.me);
 
   // Superadmin owns platform identities and commercial catalogue mutations.
@@ -82,9 +85,12 @@ function createPlatformRouter({ authenticate }) {
   router.post(
     "/notifications/broadcast",
     requirePlatformRoles("superadmin", "manager"),
-    validate(broadcastNotificationSchema),
+    validate(broadcastNotificationSchema.extend({ target: z.enum(["all", "student", "lecturer", "school_admin", "manager"]) })),
     async (req, res, next) => {
       try {
+        if (req.body.target === "manager" && req.platformAdmin.role !== "superadmin") {
+          return res.status(403).json({ success: false, message: "Superadmin access required" });
+        }
         const targetUsers =
           await adminRepository.findUsersByPlatformTarget(
             req.body.target
