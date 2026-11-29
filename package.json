@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "jest --runInBand --detectOpenHandles --forceExit",
+    "test": "node --test tests/edux-api.test.js tests/course_topics_grading.test.js tests/non_ai_grading_flow.test.js tests/phase2_submission_review_topics.test.js tests/phase3_adaptive_scheduling.test.js tests/phase5_content_and_consumed.test.js",
     "test:modules": "node --test tests/modules.test.js tests/modules.integration.test.js tests/migration007.test.js",
     "db:seed": "node src/scripts/seed.js",
     "platform:bootstrap": "node src/scripts/bootstrap-platform-admins.js",
