@@ -123,12 +123,16 @@ const GradingRepository = {
         savedGrade = rows[0];
       }
 
-      // 3. Cập nhật submission status = 'graded', published_at = NOW(), final_score = score
+      // 3. Cập nhật submission status = 'graded', published_at = NOW(), final_score = score, mở khóa cờ resubmit
       await client.query(
         `UPDATE submissions
          SET status = 'graded',
              published_at = NOW(),
              final_score = $1,
+             is_published = TRUE,
+             needs_regrade = FALSE,
+             resubmit_reason = NULL,
+             resubmit_requested_at = NULL,
              updated_at = NOW()
          WHERE id = $2 AND school_id = $3`,
         [score, submission_id, school_id]

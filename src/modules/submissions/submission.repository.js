@@ -167,6 +167,10 @@ const SubmissionRepository = {
       SET latest_version_no = $1, status = $2, last_submitted_at = NOW(), updated_at = NOW(),
           final_score = NULL,
           published_at = NULL,
+          is_published = FALSE,
+          needs_regrade = TRUE,
+          resubmit_reason = NULL,
+          resubmit_requested_at = NULL,
           no_ai_used = COALESCE($5, no_ai_used),
           no_ai_note = COALESCE($6, no_ai_note)
       WHERE id = $3 AND school_id = $4
@@ -359,6 +363,26 @@ const SubmissionRepository = {
   },
 
   /**
+   * Giảng viên yêu cầu sinh viên nộp lại bài (kể cả sau khi đã chấm điểm)
+   */
+  async requestResubmit(id, schoolId, reason = '') {
+    const query = `
+      UPDATE submissions
+      SET status = 'resubmission_requested',
+          resubmit_reason = $1,
+          resubmit_requested_at = NOW(),
+          is_published = FALSE,
+          published_at = NULL,
+          updated_at = NOW()
+      WHERE id = $2
+        AND school_id = $3
+      RETURNING *;
+    `;
+    const { rows } = await pool.query(query, [reason || null, id, schoolId]);
+    return rows[0] || null;
+  },
+
+  /**
    * Cập nhật trạng thái bài nộp
    */
   async updateStatus(id, schoolId, status) {
@@ -424,9 +448,15 @@ const SubmissionRepository = {
           s.student_id,
           s.latest_version_no,
           CASE 
+            WHEN LOWER(s.status) IN ('resubmission_requested', 'resubmit_requested') THEN 'resubmission_requested'
+            WHEN LOWER(s.status) = 'resubmitted' AND COALESCE(s.needs_regrade, FALSE) = TRUE THEN 'resubmitted'
             WHEN (g.score IS NOT NULL OR s.final_score IS NOT NULL OR LOWER(s.status) IN ('graded', 'published')) THEN 'graded'
             ELSE s.status
           END AS status,
+          s.resubmit_reason,
+          s.resubmit_requested_at,
+          s.is_published,
+          s.needs_regrade,
           s.submitted_at,
           s.last_submitted_at,
           COALESCE(s.published_at, g.graded_at) AS published_at,
