@@ -597,7 +597,7 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
  * @param {Array} data.activeRubrics Danh sách rubric active đã được lọc và chuẩn hóa
  * @param {boolean} data.aiDeclarationRequired Cờ bài tập có yêu cầu khai báo AI Audit Log hay không
  */
-async function evaluateRubricWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null }) {
+async function evaluateRubricAuditOnlyWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null }) {
   // Ưu tiên key audit riêng để tránh quá tải key chính
   const auditKey = process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
   if (!auditKey) {
@@ -780,8 +780,8 @@ ${topicsInstruction}
 - Trả về kết quả hoàn toàn bằng tiếng Việt có dấu.
 `);
 
-  // Cấu hình Schema bắt buộc Gemini trả về đúng khuôn JSON theo yêu cầu
-  const rubricResponseSchema = {
+  // Cấu hình Schema bắt buộc Gemini trả về đúng khuôn JSON theo yêu cầu (KHÔNG gồm viva_questions để tách chạy song song)
+  const rubricAuditResponseSchema = {
     type: Type.OBJECT,
     properties: {
       grading_breakdown: {
@@ -797,7 +797,7 @@ ${topicsInstruction}
             criteria: { type: Type.STRING },
             max_score: { type: Type.NUMBER, description: "Điểm tối đa của tiêu chí theo trọng số" },
             awarded_score: { type: Type.NUMBER, description: "Điểm từ 0.0 đến max_score tương ứng của tiêu chí" },
-            comment: { type: Type.STRING, description: "Giải thích cụ thể lý do cộng/trừ điểm dựa trên code thực tế và các Scope khai báo AI" }
+            comment: { type: Type.STRING, description: "Nhận xét ngắn gọn (1-2 câu) đi thẳng vào trọng tâm kỹ thuật và đối soát AI" }
           },
           required: ["criterion_key", "criteria", "max_score", "awarded_score", "comment"]
         }
@@ -828,21 +828,6 @@ ${topicsInstruction}
         },
         required: ["match_percentage", "risk_level", "ai_transparency_index", "reflection_depth", "penalty_applied", "penalty_reason"]
       },
-      viva_questions: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.INTEGER },
-            rubric_criterion: { type: Type.STRING },
-            target_file: { type: Type.STRING },
-            target_code_snippet: { type: Type.STRING },
-            question: { type: Type.STRING },
-            expected_answer_criteria: { type: Type.STRING }
-          },
-          required: ["id", "rubric_criterion", "target_file", "target_code_snippet", "question", "expected_answer_criteria"]
-        }
-      },
       recommended_topics: {
         type: Type.ARRAY,
         description: "Danh sách 0-3 chủ đề môn học sinh viên cần củng cố lại kiến thức, chọn chính xác từ danh sách Canonical Topics",
@@ -851,119 +836,37 @@ ${topicsInstruction}
           properties: {
             topic_id: { type: Type.STRING, description: "ID UUID của topic trong danh sách course_topics" },
             priority: { type: Type.STRING, enum: ["high", "medium", "low"] },
-            reason: { type: Type.STRING, description: "Lý do vì sao sinh viên cần củng cố chủ đề này" }
+            reason: { type: Type.STRING, description: "Lý do ngắn gọn (<120 ký tự)" }
           },
           required: ["topic_id", "priority", "reason"]
         }
       },
       overall_verdict: {
         type: Type.STRING,
-        description: "Bản tóm tắt kết luận thẩm định chi tiết bằng Tiếng Việt chuẩn có dấu"
+        description: "Kết luận thẩm định súc tích (2-3 câu) bằng Tiếng Việt có dấu, đi thẳng vào trọng tâm kỹ thuật"
       }
     },
     required: ["grading_breakdown", "total_score_10", "risk_level", "overall_verdict"]
   };
 
-  const generateConfig = {
+  const concisePrompt = `${prompt}\n\nLƯU Ý TỐC ĐỘ & ĐỘ SÚC TÍCH: Trả lời ngắn gọn, đi thẳng vào trọng tâm kỹ thuật (mỗi comment 1-2 câu, overall_verdict 2-3 câu).`;
+
+  const parsed = await callGeminiJsonPool({
+    prompt: concisePrompt,
     systemInstruction,
-    temperature: 0.1, // Giữ nguyên để AI chấm điểm logic, ít sáng tạo bừa
-    maxOutputTokens: 8192, // QUAN TRỌNG: Tránh bị cụt JSON khi bài code quá dài
-    responseMimeType: "application/json",
-    responseSchema: rubricResponseSchema,
-    // Bổ sung safety settings để tránh bị chặn nhầm các đoạn code liên quan đến bảo mật/SQL/Auth
-    safetySettings: [
-      {
-        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-      },
-      {
-        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-      },
-    ],
-  };
+    responseSchema: rubricAuditResponseSchema,
+    maxOutputTokens: 2048,
+    temperature: 0.1,
+    auditKey,
+    tag: 'Gemini Audit',
+  });
 
-  const primaryModel = normalizeGeminiModel(
-    process.env.GEMINI_MODEL_AUDIT ||
-    process.env.GEMINI_MODEL,
-    "gemini-3.5-flash"
-  );
-
-  const candidateModels = Array.from(
-    new Set([
-      primaryModel,
-      "gemini-3.5-flash",
-      "gemini-3.5-flash-lite",
-    ])
-  );
-
-  // Pool các API key dự phòng để tránh rate-limit / quota spike theo project
-  const candidateKeys = [
-    process.env.GEMINI_API_KEY_AUDIT,
-    process.env.GEMINI_API_KEY,
-    process.env.GEMINI_API_KEY_PRE_CHECK_SUBMIT
-  ].filter(Boolean);
-
-  let response = null;
-  let lastError = null;
-
-  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-    const currentModel = candidateModels[mIdx];
-    const currentKey = candidateKeys[mIdx % candidateKeys.length] || auditKey;
-    const currentAi = await getGeminiClient(currentKey);
-
-    try {
-      console.log(`[ART-AI Debug] >>> Đang gọi Gemini với Model: "${currentModel}" (env GEMINI_MODEL="${process.env.GEMINI_MODEL}") [thử nghiệm model ${mIdx + 1}/${candidateModels.length}]`);
-      response = await callGeminiWithRetry(() => currentAi.models.generateContent({
-        model: currentModel,
-        contents: prompt,
-        config: generateConfig,
-      }), 3, 1500);
-
-      if (response && response.text) {
-        break; // Gọi thành công!
-      }
-    } catch (err) {
-      lastError = err;
-      const status = err?.status || err?.statusCode || 503;
-      console.warn(`[Gemini Audit] Model "${currentModel}" gặp lỗi (${status} - ${err.message?.slice(0, 100)}). Tự động chuyển sang model tiếp theo trong pool...`);
-    }
-  }
-
-  // Nếu toàn bộ pool model đều bị 503 hoặc quá tải, kích hoạt khung thẩm định sư phạm dự phòng
-  if (!response || !response.text) {
-    console.error(`[Gemini Audit] Toàn bộ các model (${candidateModels.join(', ')}) đều quá tải/503. Kích hoạt Khung Thẩm Định Sư Phạm Dự Phòng.`);
-    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(response.text);
-  } catch (parseErr) {
-    console.warn(`[Gemini Audit] Lỗi parse JSON từ Gemini response: ${parseErr.message}. Kích hoạt fallback.`);
+  if (!parsed) {
     return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
   }
 
   // Áp dụng Guardrails để kiểm tra, ép trần max_score và tính tổng thang 10.0
   const guardrailed = applyScoringGuardrails(parsed, finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed, rubricAuditStats);
-
-  // Chuẩn hóa viva_questions nếu có
-  if (Array.isArray(guardrailed.viva_questions)) {
-    guardrailed.viva_questions.forEach(q => {
-      if (!q.expected_answer_criteria && q.expected_answer_key) {
-        q.expected_answer_criteria = q.expected_answer_key;
-      }
-      if (!q.expected_answer_key && q.expected_answer_criteria) {
-        q.expected_answer_key = q.expected_answer_criteria;
-      }
-      if (!q.target_code_snippet && q.target_function_or_snippet) {
-        q.target_code_snippet = q.target_function_or_snippet;
-      }
-      if (!q.target_function_or_snippet && q.target_code_snippet) {
-        q.target_function_or_snippet = q.target_code_snippet;
-      }
-    });
-  }
 
   guardrailed.course_topics = courseTopics || [];
   guardrailed.has_course_topics = Array.isArray(courseTopics) && courseTopics.length > 0;
@@ -995,6 +898,184 @@ ${topicsInstruction}
   }
 
   return sanitizeObjectStrings(guardrailed);
+}
+
+/**
+ * Helper dùng chung gọi Gemini pool với JSON schema, ưu tiên gemini-3.5-flash-lite để đạt tốc độ cao
+ */
+async function callGeminiJsonPool({ prompt, systemInstruction, responseSchema, maxOutputTokens = 2048, temperature = 0.1, auditKey, tag = 'Gemini JSON' }) {
+  const effectiveKey = auditKey || process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
+  if (!effectiveKey) return null;
+
+  const generateConfig = {
+    ...(systemInstruction ? { systemInstruction } : {}),
+    temperature,
+    maxOutputTokens,
+    responseMimeType: "application/json",
+    responseSchema,
+    safetySettings: [
+      {
+        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+      },
+    ],
+  };
+
+  const primaryModel = normalizeGeminiModel(
+    process.env.GEMINI_MODEL_AUDIT || process.env.GEMINI_MODEL,
+    "gemini-3.5-flash-lite"
+  );
+
+  const candidateModels = Array.from(
+    new Set([
+      primaryModel,
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+    ])
+  );
+
+  const candidateKeys = [
+    process.env.GEMINI_API_KEY_AUDIT,
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY_PRE_CHECK_SUBMIT
+  ].filter(Boolean);
+
+  let response = null;
+
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+    const currentModel = candidateModels[mIdx];
+    const currentKey = candidateKeys[mIdx % candidateKeys.length] || effectiveKey;
+    const currentAi = await getGeminiClient(currentKey);
+
+    try {
+      console.log(`[ART-AI Debug] >>> [${tag}] Đang gọi Gemini Model: "${currentModel}" [thử ${mIdx + 1}/${candidateModels.length}]`);
+      response = await callGeminiWithRetry(() => currentAi.models.generateContent({
+        model: currentModel,
+        contents: prompt,
+        config: generateConfig,
+      }), 2, 800);
+
+      if (response && response.text) {
+        break;
+      }
+    } catch (err) {
+      const status = err?.status || err?.statusCode || 503;
+      console.warn(`[${tag}] Model "${currentModel}" lỗi (${status} - ${err.message?.slice(0, 100)}). Chuyển model tiếp theo...`);
+    }
+  }
+
+  if (!response || !response.text) {
+    console.error(`[${tag}] Toàn bộ model (${candidateModels.join(', ')}) đều quá tải/lỗi.`);
+    return null;
+  }
+
+  try {
+    return JSON.parse(response.text);
+  } catch (parseErr) {
+    console.warn(`[${tag}] Lỗi parse JSON từ Gemini response: ${parseErr.message}`);
+    return null;
+  }
+}
+
+/**
+ * 2a. Hàm chuyên biệt sinh ĐÚNG 3 câu hỏi vấn đáp Viva từ AST & mã nguồn thực tế (chạy song song với Audit Rubric)
+ */
+async function generateVivaQuestionsFromAstWithGemini({ assignmentInfo, sourceCode, noAiUsed = false, activeRubrics = [], rubricConfigs = [], aiDeclarationRequired = true, noAiNote = '', courseTopics = [], rubricAuditStats = null }) {
+  const auditKey = process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
+  if (!auditKey) {
+    throw new Error("GEMINI_API_KEY_MISSING: Chưa cấu hình GEMINI_API_KEY_AUDIT hoặc GEMINI_API_KEY trong file .env");
+  }
+
+  const vivaSchema = {
+    type: Type.OBJECT,
+    properties: {
+      viva_questions: {
+        type: Type.ARRAY,
+        description: "Đúng 3 câu hỏi vấn đáp Viva dựa trên AST và code thực tế",
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.INTEGER },
+            rubric_criterion: { type: Type.STRING },
+            target_file: { type: Type.STRING },
+            target_code_snippet: { type: Type.STRING },
+            question: { type: Type.STRING },
+            expected_answer_criteria: { type: Type.STRING }
+          },
+          required: ["id", "rubric_criterion", "target_file", "target_code_snippet", "question", "expected_answer_criteria"]
+        }
+      }
+    },
+    required: ["viva_questions"]
+  };
+
+  const modeNote = noAiUsed
+    ? 'Chế độ CODE OWNERSHIP VERIFICATION (Zero-AI): kiểm chứng sinh viên tự viết code 100%.'
+    : 'Kiểm chứng hiểu biết thuật toán, kiến trúc hàm và xử lý ca biên trong mã nguồn.';
+
+  const vivaPrompt = `Bạn là Giảng viên Kỹ thuật Phần mềm. Dựa vào cấu trúc AST và mã nguồn dưới đây, hãy sinh ĐÚNG 3 câu hỏi vấn đáp Viva ngắn gọn, sắc bén bằng Tiếng Việt có dấu.
+${modeNote}
+Yêu cầu: Mỗi câu hỏi phải chỉ đích danh tên file ("target_file") và đoạn code/hàm cụ thể ("target_code_snippet" <= 2 dòng). Câu hỏi và "expected_answer_criteria" viết ngắn gọn (tối đa 2 câu), đi thẳng vào trọng tâm kỹ thuật.
+
+[ĐỀ BÀI]:
+${(assignmentInfo || '').slice(0, 1200)}
+
+[AST & MÃ NGUỒN]:
+${sourceCode || 'Không có mã nguồn.'}`;
+
+  const parsed = await callGeminiJsonPool({
+    prompt: vivaPrompt,
+    responseSchema: vivaSchema,
+    maxOutputTokens: 1536,
+    temperature: 0.2,
+    auditKey,
+    tag: 'Gemini AST Viva',
+  });
+
+  let questions = Array.isArray(parsed?.viva_questions) ? parsed.viva_questions.slice(0, 3) : [];
+  if (questions.length === 0) {
+    const fb = generatePedagogicalFallbackResult({
+      assignmentInfo,
+      sourceCode,
+      activeRubrics,
+      rubricConfigs,
+      aiDeclarationRequired,
+      noAiUsed,
+      noAiNote,
+      courseTopics,
+      rubricAuditStats,
+    });
+    questions = Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3) : [];
+  }
+
+  return sanitizeObjectStrings(questions.map((q, idx) => ({
+    id: q.id || idx + 1,
+    rubric_criterion: q.rubric_criterion || 'IMPLEMENTATION_QUALITY',
+    target_file: q.target_file || 'SourceCode',
+    target_code_snippet: q.target_code_snippet || q.target_function_or_snippet || '',
+    target_function_or_snippet: q.target_code_snippet || q.target_function_or_snippet || '',
+    question: q.question || '',
+    expected_answer_criteria: q.expected_answer_criteria || q.expected_answer_key || '',
+    expected_answer_key: q.expected_answer_criteria || q.expected_answer_key || '',
+  })));
+}
+
+/**
+ * 2. Hàm tổng hợp tương thích ngược: chạy song song Audit Rubric + Sinh 3 câu hỏi AST Viva qua Promise.all
+ */
+async function evaluateRubricWithGemini(params) {
+  const [auditResult, vivaQuestions] = await Promise.all([
+    evaluateRubricAuditOnlyWithGemini(params),
+    generateVivaQuestionsFromAstWithGemini(params),
+  ]);
+  return {
+    ...auditResult,
+    viva_questions: Array.isArray(vivaQuestions) ? vivaQuestions : (auditResult?.viva_questions || []),
+  };
 }
 
 function cleanVietnameseEncoding(str) {
@@ -1514,6 +1595,8 @@ function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '
 module.exports = {
   askGemini,
   evaluateRubricWithGemini,
+  evaluateRubricAuditOnlyWithGemini,
+  generateVivaQuestionsFromAstWithGemini,
   generatePedagogicalFallbackResult,
   preSubmissionSanityCheckWithGemini,
   generateClassAiAdvisoryWithGemini,

@@ -292,15 +292,15 @@ const GradingRepository = {
          evaluation_data, rubric_scores, viva_questions, total_score, overall_verdict, evaluated_at, updated_at)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), NOW())
       ON CONFLICT (submission_version_id) DO UPDATE SET
-        pattern = EXCLUDED.pattern,
-        risk_level = EXCLUDED.risk_level,
-        transparency_score = EXCLUDED.transparency_score,
-        summary = EXCLUDED.summary,
-        evaluation_data = EXCLUDED.evaluation_data,
-        rubric_scores = EXCLUDED.rubric_scores,
-        viva_questions = EXCLUDED.viva_questions,
-        total_score = EXCLUDED.total_score,
-        overall_verdict = EXCLUDED.overall_verdict,
+        pattern = COALESCE(NULLIF(EXCLUDED.pattern, ''), ai_evaluations.pattern),
+        risk_level = COALESCE(NULLIF(EXCLUDED.risk_level, ''), ai_evaluations.risk_level),
+        transparency_score = COALESCE(EXCLUDED.transparency_score, ai_evaluations.transparency_score),
+        summary = COALESCE(NULLIF(EXCLUDED.summary, ''), ai_evaluations.summary),
+        evaluation_data = COALESCE(EXCLUDED.evaluation_data, ai_evaluations.evaluation_data),
+        rubric_scores = COALESCE(EXCLUDED.rubric_scores, ai_evaluations.rubric_scores),
+        viva_questions = COALESCE(EXCLUDED.viva_questions, ai_evaluations.viva_questions),
+        total_score = COALESCE(EXCLUDED.total_score, ai_evaluations.total_score),
+        overall_verdict = COALESCE(NULLIF(EXCLUDED.overall_verdict, ''), ai_evaluations.overall_verdict),
         evaluated_at = NOW(),
         updated_at = NOW()
       RETURNING *
