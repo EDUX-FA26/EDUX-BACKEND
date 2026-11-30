@@ -1,7 +1,7 @@
 const ExcelJS = require('exceljs');
 const GradingRepository = require('./grading.repository');
 const { evaluateRubricWithGemini, generatePedagogicalFallbackResult, applyScoringGuardrails, filterAndRescaleRubricsForNonAi } = require('../../config/gemini.config');
-const { normalizeAuditData } = require('../../utils/aiAuditHelper');
+const { normalizeAuditData, buildNormalizedRubricAuditForGrading } = require('../../utils/aiAuditHelper');
 const AssignmentRepository = require('../assignments/assignment.repository');
 const { DEFAULT_RUBRIC_CONFIGS } = require('../assignments/assignment.constants');
 
@@ -661,7 +661,7 @@ const GradingService = {
       throw new Error('Không đọc được nội dung tệp bài nộp để AI đánh giá, vui lòng kiểm tra tệp hoặc chấm thủ công');
     }
 
-    // Kiểm tra cờ Cam kết không dùng AI (Zero-AI / 100% tự thực hiện) hoặc không có bản ghi khai báo AI nào
+    // Kiểm tra cờ Cam kết không dùng AI (Zero-AI / 100% tự thực hiện) hoặc chuẩn hóa 5 tiêu chí khai báo
     const normalizedAudit = normalizeAuditData(
       auditData.latestVersion?.note ||
       clientContext.aiAuditData ||
@@ -669,24 +669,23 @@ const GradingService = {
     );
 
     const scopes = normalizedAudit?.scopes || [];
-    const hasDeclaredAnyAi = Boolean(
-      (scopes.length > 0 && scopes.some(s => {
-        const decs = s.declarations || {};
-        return Object.values(decs).some(d => (d?.prompt || d?.prompt_used || d?.reflection || '').trim().length > 0);
-      })) ||
-      (Array.isArray(auditData.aiInteractions) && auditData.aiInteractions.length > 0) ||
-      (Array.isArray(clientContext.aiDeclarations) && clientContext.aiDeclarations.some(d => (d?.prompt || d?.studentReflection || '').trim().length > 0))
-    );
-
-    const isNoAiUsed = Boolean(
+    const explicitNoAiFlag = Boolean(
       auditData.submission?.no_ai_used === true ||
       auditData.submission?.no_ai_used === 'true' ||
       auditData.submission?.noAiUsed === true ||
       clientContext.no_ai_used === true ||
       clientContext.noAiUsed === true ||
-      (normalizedAudit && (normalizedAudit.no_ai_used === true || normalizedAudit.noAiUsed === true)) ||
-      !hasDeclaredAnyAi
+      (normalizedAudit && (normalizedAudit.no_ai_used === true || normalizedAudit.noAiUsed === true))
     );
+
+    const rubricAuditStats = buildNormalizedRubricAuditForGrading({
+      scopes,
+      noAiUsed: explicitNoAiFlag,
+    });
+
+    const hasAiInteractionsInDb = Array.isArray(auditData.aiInteractions) && auditData.aiInteractions.length > 0;
+    const hasDeclaredAnyAi = Boolean(rubricAuditStats.declaredAiCount > 0 || hasAiInteractionsInDb);
+    const isNoAiUsed = Boolean(explicitNoAiFlag || !hasDeclaredAnyAi);
     const noAiNote =
       auditData.submission?.no_ai_note ||
       auditData.submission?.noAiNote ||
@@ -701,62 +700,51 @@ const GradingService = {
       auditData.submission.ai_declaration_required !== false &&
       clientContext.ai_declaration_required !== false;
 
-    // 4. Phân tích ghi chú phiên bản và Khai báo AI của sinh viên qua helper normalizeAuditData (Backward Compatible)
+    // 4. Phân tích ghi chú phiên bản và Khai báo AI của sinh viên qua helper chuẩn hóa
     let aiAuditSummary = '';
 
     if (isNoAiUsed) {
-      aiAuditSummary = `[CAM KẾT LIÊM CHÍNH HỌC THUẬT: ZERO-AI / TỰ THỰC HIỆN 100%]:
-Sinh viên cam kết tự thực hiện 100% bài làm mà không sử dụng bất kỳ công cụ AI hỗ trợ nào. Không có nhật ký tương tác AI để đánh giá quá trình prompt.
+      aiAuditSummary = `[CAM KẾT LIÊM CHÍNH HỌC THUẬT: 100% TỰ THỰC HIỆN / ZERO-AI]:
+Sinh viên xác nhận tự thực hiện thủ công 100% ở tất cả tiêu chí (${rubricAuditStats.selfWrittenCount}/${rubricAuditStats.totalCriteriaCount} tiêu chí ở trạng thái SELF_WRITTEN_NO_AI), không sử dụng công cụ AI.
 ${noAiNote ? `Ghi chú tiến trình / phương pháp tự thực hiện của sinh viên: "${noAiNote}".` : 'Sinh viên tự nghiên cứu và hoàn thành mã nguồn.'}
 Chế độ thẩm định: Kích hoạt Code Ownership Verification (Kiểm tra quyền tác giả mã nguồn độc lập).
 Tập trung phân tích trực tiếp nội dung bài nộp đối chiếu với yêu cầu đề bài (tính đúng đắn kỹ thuật, cấu trúc OOP, xử lý ngoại lệ, mức độ hoàn thiện) để đề xuất điểm số công bằng trên thang 10.
 Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm tra mức độ nắm vững cấu trúc giải thuật, kiến trúc hàm, luồng dữ liệu, xử lý ngoại lệ và ca biên của code trước khi chốt điểm chính thức.`;
     } else if (isAiRequired) {
-      const scopes = normalizedAudit?.scopes || [];
-
-      // 5. Chuẩn bị AI Audit Declarations theo mô hình Đa phân rã (Multi-Scope)
-      if (scopes.length > 0) {
-        aiAuditSummary += `[KIỂM TOÁN KHAI BÁO AI THEO MÔ HÌNH ĐA PHÂN RÃ (MULTI-SCOPE AI AUDIT) - TỔNG CỘNG ${scopes.length} PHẠM VI/MODULE]:\n`;
-        aiAuditSummary += `Sinh viên đã phân rã bài toán thành ${scopes.length} phạm vi kỹ thuật độc lập để tương tác với AI:\n`;
+      // 5. Chuẩn bị AI Audit Declarations đã chuẩn hóa rõ DECLARED_AI_USAGE vs SELF_WRITTEN_NO_AI
+      if (rubricAuditStats.scopes.length > 0) {
+        aiAuditSummary += `[KIỂM TOÁN KHAI BÁO AI THEO TỪNG TIÊU CHÍ RUBRIC (${rubricAuditStats.auditStatusLabel})]:\n`;
+        aiAuditSummary += `Lưu ý: Sinh viên chỉ cần khai báo ở các tiêu chí có dùng AI (DECLARED_AI_USAGE). Các tiêu chí SELF_WRITTEN_NO_AI là sinh viên tự làm thủ công hoàn toàn và hợp lệ.\n`;
 
         const allPrompts = [];
 
-        scopes.forEach((scope, sIdx) => {
-          const scopeTitle = scope.scope_title || scope.title || `Scope ${sIdx + 1}`;
-          const scopeDesc = scope.scope_description || scope.description || 'Chưa cung cấp mô tả kỹ thuật chi tiết.';
-
-          aiAuditSummary += `\n--- PHẠM VI ${sIdx + 1}: ${scopeTitle} ---\n`;
-          aiAuditSummary += `Mô tả: ${scopeDesc}\n`;
+        rubricAuditStats.scopes.forEach((normScope, sIdx) => {
+          aiAuditSummary += `\n--- PHẠM VI ${sIdx + 1}: ${normScope.scopeTitle} ---\n`;
+          aiAuditSummary += `Mô tả: ${normScope.scopeDescription}\n`;
           aiAuditSummary += `Chi tiết 5 tiêu chí:\n`;
 
-          const decs = scope.declarations || {};
-          const criteriaList = [
-            { key: 'decomposition', name: 'Decomposition (Phân rã bài toán)' },
-            { key: 'pattern_recognition', altKey: 'pattern', name: 'Pattern Recognition (Nhận diện mẫu)' },
-            { key: 'abstraction', name: 'Abstraction (Trừu tượng hóa & Mô hình)' },
-            { key: 'algorithmic_thinking', altKey: 'algorithmic', name: 'Algorithmic Thinking (Tư duy thuật toán)' },
-            { key: 'reflection', name: 'Reflection (Phản tư & Đánh giá giải pháp)' },
-          ];
-
-          criteriaList.forEach((crit) => {
-            const d = decs[crit.key] || (crit.altKey ? decs[crit.altKey] : null) || {};
-            const promptText = (d.prompt || '').trim();
-            if (promptText) allPrompts.push(promptText);
-
-            aiAuditSummary += `  * [${crit.name}]:
-      - Tool & Decision: ${d.tool || d.aiTool || 'Chưa khai báo'} | Quyết định: ${d.decision || 'Chưa khai báo'}
-      - Prompt/Input Used: ${d.prompt || 'Không có câu lệnh'}
-      - AI Respond Summary: ${d.response || d.responseSummary || d.aiResponseSummary || 'Không có tóm tắt'}
-      - Student Self-Reflection: ${d.reflection || d.studentReflection || 'Không có phản tư'}\n`;
+          normScope.criteria.forEach((entry) => {
+            if (entry.status === 'DECLARED_AI_USAGE') {
+              if (entry.prompt) allPrompts.push(entry.prompt);
+              aiAuditSummary += `  * [${entry.criteriaName}] -> status: "DECLARED_AI_USAGE"
+      - aiToolUsed: ${entry.aiToolUsed}
+      - decision: ${entry.decision}
+      - prompt: ${entry.prompt || '(Không có)'}
+      - responseSummary: ${entry.responseSummary || '(Không có)'}
+      - selfReflection: ${entry.selfReflection || '(Không có)'}\n`;
+            } else {
+              aiAuditSummary += `  * [${entry.criteriaName}] -> status: "SELF_WRITTEN_NO_AI"
+      - Ghi chú: ${entry.note}\n`;
+            }
           });
         });
 
         const uniquePrompts = new Set(allPrompts);
         if (allPrompts.length >= 3 && uniquePrompts.size === 1) {
-          aiAuditSummary += `\n\n[CẢNH BÁO KIỂM TOÁN TỰ ĐỘNG]: Tất cả ${allPrompts.length} câu lệnh (Prompt) qua các phạm vi đều copy-paste giống hệt nhau ('${allPrompts[0].slice(0, 80)}...'). Đây là hành vi khai báo đối phó, sơ sài, thiếu chiều sâu kỹ thuật. Cần kiểm tra xem nội dung khai báo có khớp với công nghệ của mã nguồn thực tế hay hoàn toàn lạc đề, và trừ điểm tiêu chí reflection.`;
+          aiAuditSummary += `\n\n[CẢNH BÁO KIỂM TOÁN TỰ ĐỘNG]: Tất cả ${allPrompts.length} câu lệnh (Prompt) ở các tiêu chí có khai báo AI đều copy-paste giống hệt nhau ('${allPrompts[0].slice(0, 80)}...'). Cần kiểm tra xem nội dung khai báo có khớp với mã nguồn thực tế hay không.`;
         }
       } else {
-        aiAuditSummary = 'Sinh viên KHÔNG thực hiện khai báo sử dụng AI trong ghi chú bài nộp.';
+        aiAuditSummary = 'Sinh viên tự thực hiện thủ công các tiêu chí (SELF_WRITTEN_NO_AI).';
       }
 
       // Tích hợp dữ liệu từ bảng ai_interactions (nếu có)
@@ -848,6 +836,10 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
         );
 
     // 8. Gọi hàm evaluateRubricWithGemini thẩm định đối soát chéo thực tế qua Gemini
+    const effectiveAuditStats = hasAiInteractionsInDb && rubricAuditStats.declaredAiCount === 0
+      ? null
+      : rubricAuditStats;
+
     let result;
     try {
       result = await evaluateRubricWithGemini({
@@ -862,6 +854,7 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
         noAiUsed: isNoAiUsed,
         noAiNote: noAiNote,
         courseTopics: auditData.courseTopics || [],
+        rubricAuditStats: effectiveAuditStats,
       });
     } catch (evalErr) {
       console.warn(`[ART-AI] evaluateRubricWithGemini thất bại (${evalErr.status || evalErr.message}). Tự động kích hoạt Khung Thẩm Định Sư Phạm Dự Phòng...`);
@@ -875,11 +868,12 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
         noAiUsed: isNoAiUsed,
         noAiNote: noAiNote,
         courseTopics: auditData.courseTopics || [],
+        rubricAuditStats: effectiveAuditStats,
       });
     }
 
     // BƯỚC 3: CƠ CHẾ PHÒNG VỆ HẬU KỲ (BACKEND SCORING GUARDRAILS)
-    result = applyScoringGuardrails(result, finalActiveRubrics, isAiRequired && !isNoAiUsed, isNoAiUsed);
+    result = applyScoringGuardrails(result, finalActiveRubrics, isAiRequired && !isNoAiUsed, isNoAiUsed, effectiveAuditStats);
 
     result.no_ai_used = isNoAiUsed;
     result.no_ai_note = noAiNote;

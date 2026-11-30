@@ -12,13 +12,37 @@ const submitSubmissionSchema = z.object({
 const queryAssignmentSubmissionsSchema = z.object({
   page: z.string().regex(/^\d+$/).optional().transform(Number),
   limit: z.string().regex(/^\d+$/).optional().transform(Number),
-  status: z.enum(['draft', 'pending', 'submitted', 'resubmitted', 'late', 'evaluated', 'reviewed', 'graded', 'flagged', 'withdrawn']).optional()
+  status: z.enum([
+    'draft',
+    'pending',
+    'submitted',
+    'resubmitted',
+    'resubmission_requested',
+    'resubmit_requested',
+    'late',
+    'evaluated',
+    'reviewed',
+    'graded',
+    'published',
+    'flagged',
+    'withdrawn',
+  ]).optional()
 });
 
-// Schema cho việc review bài nộp
+// Schema cho việc review / request resubmit bài nộp
 const reviewSubmissionSchema = z.object({
-  status: z.enum(['reviewed', 'graded', 'flagged']),
-  feedback: z.string().optional()
+  status: z.enum([
+    'reviewed',
+    'graded',
+    'flagged',
+    'submitted',
+    'resubmission_requested',
+    'resubmit_requested',
+  ]),
+  feedback: z.string().optional(),
+  note: z.string().optional(),
+  reason: z.string().optional(),
+  resubmit_reason: z.string().optional(),
 });
 
 // Schema cho auto-save draft declarations

@@ -282,7 +282,7 @@ function filterAndRescaleRubricsForNonAi(rubrics) {
  * @param {boolean} aiDeclarationRequired Cờ bài tập có yêu cầu khai báo AI Audit Log hay không
  * @returns {string}
  */
-function buildDynamicGradingSystemInstruction(activeRubrics, aiDeclarationRequired = true, noAiUsed = false) {
+function buildDynamicGradingSystemInstruction(activeRubrics, aiDeclarationRequired = true, noAiUsed = false, rubricAuditStats = null) {
   const criteriaLines = activeRubrics
     .map(
       (r) =>
@@ -290,7 +290,7 @@ function buildDynamicGradingSystemInstruction(activeRubrics, aiDeclarationRequir
     )
     .join('\n');
 
-  if (noAiUsed) {
+  if (noAiUsed || (aiDeclarationRequired && rubricAuditStats && rubricAuditStats.declaredAiCount === 0)) {
     return `Bạn là Trợ lý AI thẩm định và chấm điểm chuyên môn cho bài tập lập trình SE/IT.
 
 BỐI CẢNH & NGUYÊN TẮC BẮT BUỘC (QUAN TRỌNG NHẤT):
@@ -339,19 +339,30 @@ NHIỆM VỤ:
 Đọc kỹ yêu cầu đề bài và toàn bộ mã nguồn bài nộp của sinh viên, sau đó chấm điểm từng tiêu chí chuyên môn trên đúng trần điểm trọng số quy định, đảm bảo tổng điểm quy đổi chính xác trên thang 10.0.`;
   }
 
-  return `Bạn là Trợ lý AI chấm điểm thông minh và công tâm cho bài tập lập trình.
+  const coverageContext = rubricAuditStats
+    ? `\nTHỐNG KÊ KHAI BÁO AI CỦA BÀI NỘP: ${rubricAuditStats.auditStatusLabel || `${rubricAuditStats.declaredAiCount} tiêu chí DECLARED_AI_USAGE, ${rubricAuditStats.selfWrittenCount} tiêu chí SELF_WRITTEN_NO_AI`}.`
+    : '';
 
-QUY TẮC BẮT BUỘC:
+  return `Bạn là Trợ lý AI chấm điểm thông minh, khách quan và công tâm cho bài tập lập trình.
+
+QUY TẮC BẮT BUỘC VỀ RUBRIC:
 - Bạn CHỈ ĐƯỢC PHÉP chấm điểm và đưa ra nhận xét dựa trên danh sách ${activeRubrics.length} tiêu chí đang được BẬT (Active) dưới đây.
 - TUYỆT ĐỐI KHÔNG đánh giá, không trừ điểm hay đề cập đến bất kỳ tiêu chí nào nằm ngoài danh sách này (các tiêu chí đã bị giảng viên tắt/uncheck).
 - Điểm chấm cho từng tiêu chí ("awarded_score") BẮT BUỘC nằm trong khoảng từ 0.0 đến đúng trần điểm tối đa ("max_score") quy định của tiêu chí đó.
 - Chấm sát thực tế yêu cầu đề bài: Nếu code chạy đúng khung sườn logic chính nhưng còn thiếu tối ưu nhỏ, trừ điểm hợp lý (0.3 - 0.8đ trên tiêu chí liên quan), không đánh trượt vô lý.
 
+QUY TẮC NGHIỆP VỤ ĐỐI VỚI TIÊU CHÍ TỰ THỰC HIỆN THỦ CÔNG ("SELF_WRITTEN_NO_AI"):${coverageContext}
+1. KHÔNG PHẠT LỖI "KHAI BÁO THIẾU": Tuyệt đối KHÔNG coi các tiêu chí có trạng thái "SELF_WRITTEN_NO_AI" (để mặc định Not Declared / không dùng AI) là "thiếu khai báo", "bỏ sót" hay "khai báo đối phó". Việc sinh viên chỉ dùng AI ở một số tiêu chí (1–3 tiêu chí) và tự thực hiện thủ công các tiêu chí còn lại là HOÀN TOÀN HỢP LỆ và được khuyến khích.
+2. CHẤM ĐIỂM HỌC THUẬT ĐỘC LẬP TRÊN SẢN PHẨM: Chấm điểm từng tiêu chí Rubric dựa trên chất lượng chuyên môn thực tế của mã nguồn / bài nộp đối chiếu với yêu cầu đề bài, bất kể tiêu chí đó là "DECLARED_AI_USAGE" hay "SELF_WRITTEN_NO_AI".
+3. ĐỐI SOÁT CHÉO THÔNG MINH THEO TỪNG NHÓM TIÊU CHÍ:
+   - Chỉ đánh giá mức độ minh bạch, chất lượng câu lệnh & tư duy phản biện (Prompt quality, Self-reflection, ai_transparency_index, match_percentage) trên NHỮNG TIÊU CHÍ CÓ TRẠNG THÁI "DECLARED_AI_USAGE".
+   - Với những tiêu chí "SELF_WRITTEN_NO_AI": nếu bài làm tự nhiên, nhất quán thì ghi nhận rõ trong nhận xét/overall_verdict là sinh viên tự thực hiện thủ công hợp lệ. CHỈ đưa ra cảnh báo cho Giảng viên (và gợi ý câu hỏi vấn đáp Viva) nếu phát hiện DẤU HIỆU BẤT THƯỜNG RÕ RỆT trong bài nộp cho thấy phần đó thực chất do AI viết nhưng sinh viên không khai báo.
+
 DANH SÁCH TIÊU CHÍ VÀ TRỌNG SỐ HIỆN HÀNH (Tổng thang điểm: 10.0):
 ${criteriaLines}
 
 NHIỆM VỤ:
-Đọc phần bài nộp mã nguồn và khai báo AI Audit Log (tất cả các Scope tương ứng) của sinh viên, sau đó chấm điểm từng tiêu chí active trên đúng trần điểm trọng số quy định, đảm bảo tổng điểm quy đổi chính xác trên thang 10.0.`;
+Đọc phần bài nộp mã nguồn và dữ liệu chuẩn hóa 5 tiêu chí khai báo AI Audit Log (phân biệt rõ "DECLARED_AI_USAGE" và "SELF_WRITTEN_NO_AI") của sinh viên, chấm điểm công bằng từng tiêu chí active trên đúng trần điểm trọng số quy định, và viết "overall_verdict" tập trung đúng trọng tâm vào các tiêu chí có sử dụng AI đồng thời ghi nhận các tiêu chí tự thực hiện thủ công.`;
 }
 
 /**
@@ -362,7 +373,7 @@ NHIỆM VỤ:
  * @param {boolean} aiDeclarationRequired Cờ bài tập có yêu cầu khai báo AI Audit Log hay không
  * @returns {any}
  */
-function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequired = true, noAiUsed = false) {
+function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, rubricAuditStats = null) {
   const aiBreakdown = Array.isArray(aiRawResult?.grading_breakdown)
     ? aiRawResult.grading_breakdown
     : (Array.isArray(aiRawResult?.rubric_evaluations)
@@ -451,8 +462,19 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
     else normalizedRisk = 'low';
   }
 
+  const effectiveNoAi = Boolean(
+    noAiUsed || (aiDeclarationRequired && rubricAuditStats && rubricAuditStats.declaredAiCount === 0)
+  );
+  const declaredCount = rubricAuditStats?.declaredAiCount ?? null;
+  const selfWrittenCount = rubricAuditStats?.selfWrittenCount ?? null;
+  const totalAuditCriteria = rubricAuditStats?.totalCriteriaCount ?? null;
+  const declaredCompletenessAvg =
+    declaredCount != null && declaredCount > 0 && Number.isFinite(Number(rubricAuditStats?.declaredCompletenessAvg))
+      ? Math.max(0, Math.min(100, Number(rubricAuditStats.declaredCompletenessAvg)))
+      : null;
+
   let audit_integrity;
-  if (noAiUsed) {
+  if (effectiveNoAi) {
     audit_integrity = {
       match_percentage: 100.0,
       risk_level: 'LOW_RISK',
@@ -460,7 +482,10 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
       ai_transparency_index: 'A+',
       reflection_depth: 'High',
       penalty_applied: false,
-      penalty_reason: 'Sinh viên cam kết tự làm 100% (Zero-AI); xác thực năng lực qua phỏng vấn Viva.',
+      penalty_reason: '100% Tự thực hiện (0 tiêu chí dùng AI); xác thực năng lực qua phỏng vấn Viva.',
+      audit_status: '100% Tự thực hiện',
+      declared_ai_count: 0,
+      self_written_count: selfWrittenCount ?? 5,
     };
   } else if (!aiDeclarationRequired) {
     audit_integrity = {
@@ -473,27 +498,54 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
       penalty_reason: 'Bài tập không yêu cầu khai báo AI Audit Log; chấm điểm chuyên môn thuần túy.',
     };
   } else if (aiRawResult?.audit_integrity) {
+    const rawMatch = Number(aiRawResult.audit_integrity.match_percentage);
+    const safeMatch = Number.isFinite(rawMatch)
+      ? Math.max(0, Math.min(100, rawMatch))
+      : (declaredCompletenessAvg ?? 95.0);
     audit_integrity = {
       ...aiRawResult.audit_integrity,
+      match_percentage: safeMatch,
       risk_level: normalizedRisk.toUpperCase() + '_RISK',
       riskLevel: normalizedRisk,
       penalty_applied: false,
-      penalty_reason: 'Không trừ điểm học thuật; sử dụng câu hỏi VIVA để giảng viên tự vấn đáp.',
+      penalty_reason:
+        declaredCount != null && totalAuditCriteria != null
+          ? `Đánh giá minh bạch AI trên ${declaredCount}/${totalAuditCriteria} tiêu chí DECLARED_AI_USAGE; ghi nhận ${selfWrittenCount} tiêu chí tự thực hiện thủ công.`
+          : 'Không trừ điểm học thuật; sử dụng câu hỏi VIVA để giảng viên tự vấn đáp.',
+      ...(declaredCount != null
+        ? {
+            declared_ai_count: declaredCount,
+            self_written_count: selfWrittenCount,
+            declared_completeness_avg: declaredCompletenessAvg,
+            audit_status: rubricAuditStats?.auditStatusLabel,
+          }
+        : {}),
     };
   } else {
     audit_integrity = {
-      match_percentage: 95.0,
+      match_percentage: declaredCompletenessAvg ?? 95.0,
       risk_level: normalizedRisk.toUpperCase() + '_RISK',
       riskLevel: normalizedRisk,
       ai_transparency_index: 'A',
       reflection_depth: 'High',
       penalty_applied: false,
-      penalty_reason: 'Không trừ điểm học thuật; sử dụng câu hỏi VIVA để giảng viên tự vấn đáp.',
+      penalty_reason:
+        declaredCount != null && totalAuditCriteria != null
+          ? `Đánh giá minh bạch AI trên ${declaredCount}/${totalAuditCriteria} tiêu chí DECLARED_AI_USAGE; ghi nhận ${selfWrittenCount} tiêu chí tự thực hiện thủ công.`
+          : 'Không trừ điểm học thuật; sử dụng câu hỏi VIVA để giảng viên tự vấn đáp.',
+      ...(declaredCount != null
+        ? {
+            declared_ai_count: declaredCount,
+            self_written_count: selfWrittenCount,
+            declared_completeness_avg: declaredCompletenessAvg,
+            audit_status: rubricAuditStats?.auditStatusLabel,
+          }
+        : {}),
     };
   }
 
   let verdict;
-  if (noAiUsed) {
+  if (effectiveNoAi) {
     const rawVerdict = aiRawResult?.overall_verdict || aiRawResult?.ai_verdict || '';
     const qnaNote = 'Lưu ý: Giảng viên nên kết hợp hỏi đáp trực tiếp (Q&A / Viva) với sinh viên để xác thực mức độ hiểu bài và tự chủ kiến thức trước khi chốt điểm chính thức.';
     if (rawVerdict) {
@@ -501,15 +553,19 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
         ? rawVerdict
         : `${rawVerdict}\n\n📌 ${qnaNote}`;
     } else {
-      verdict = `Kết luận thanh tra & chuyên môn (Zero-AI): Sinh viên tự thực hiện 100% bài làm mà không sử dụng công cụ AI. Đề xuất ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric chuyên môn. Mã nguồn đã được phân tích đối chiếu với yêu cầu đề bài về tính đúng đắn kỹ thuật, cấu trúc OOP và xử lý ngoại lệ.\n\n📌 ${qnaNote}`;
+      verdict = `Kết luận thanh tra & chuyên môn (100% Tự thực hiện): Sinh viên tự thực hiện 100% bài làm mà không sử dụng công cụ AI. Đề xuất ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric chuyên môn. Mã nguồn đã được phân tích đối chiếu với yêu cầu đề bài về tính đúng đắn kỹ thuật, cấu trúc OOP và xử lý ngoại lệ.\n\n📌 ${qnaNote}`;
     }
   } else {
+    const partialDefaultVerdict =
+      declaredCount != null && totalAuditCriteria != null
+        ? `Kết luận chuyên môn & AI Audit: Bài làm đạt ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric. Sinh viên khai báo sử dụng AI ở ${declaredCount}/${totalAuditCriteria} tiêu chí và tự thực hiện thủ công hợp lệ ở ${selfWrittenCount}/${totalAuditCriteria} tiêu chí còn lại. Khuyến nghị Giảng viên sử dụng bộ câu hỏi vấn đáp Viva để kiểm chứng thêm.`
+        : `Kết luận chuyên môn: Bài làm đạt ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric được kích hoạt. Mã nguồn đã hoàn thiện khung sườn chức năng chính. Khuyến nghị Giảng viên sử dụng bộ câu hỏi vấn đáp Viva để kiểm chứng thêm.`;
     verdict =
       aiRawResult?.overall_verdict ||
       aiRawResult?.ai_verdict ||
       (!aiDeclarationRequired
         ? `Kết luận chuyên môn: Bài làm đạt ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric chuyên môn. Mã nguồn đã hoàn thiện khung sườn chức năng chính. Khuyến nghị Giảng viên sử dụng bộ câu hỏi vấn đáp Viva để kiểm chứng thêm kỹ năng lập trình.`
-        : `Kết luận chuyên môn: Bài làm đạt ${finalTotalScore}/10 điểm theo ${activeRubrics.length} tiêu chí Rubric được kích hoạt. Mã nguồn đã hoàn thiện khung sườn chức năng chính. Khuyến nghị Giảng viên sử dụng bộ câu hỏi vấn đáp Viva để kiểm chứng thêm.`);
+        : partialDefaultVerdict);
   }
 
   return {
@@ -541,7 +597,7 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
  * @param {Array} data.activeRubrics Danh sách rubric active đã được lọc và chuẩn hóa
  * @param {boolean} data.aiDeclarationRequired Cờ bài tập có yêu cầu khai báo AI Audit Log hay không
  */
-async function evaluateRubricWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [] }) {
+async function evaluateRubricWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null }) {
   // Ưu tiên key audit riêng để tránh quá tải key chính
   const auditKey = process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
   if (!auditKey) {
@@ -594,7 +650,7 @@ async function evaluateRubricWithGemini({ assignmentInfo, sourceCode, gitHistory
   });
 
   // BƯỚC 2: Xây dựng System Instruction động theo danh sách tiêu chí Active
-  const systemInstruction = buildDynamicGradingSystemInstruction(finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed);
+  const systemInstruction = buildDynamicGradingSystemInstruction(finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed, rubricAuditStats);
 
   const topicsSection = (Array.isArray(courseTopics) && courseTopics.length > 0)
     ? `
@@ -716,6 +772,10 @@ ${oralExamLogs || "Chưa có bản ghi phỏng vấn Viva."}
 - TUYỆT ĐỐI KHÔNG đánh giá, không trừ điểm hay đề cập đến bất kỳ tiêu chí nào khác nằm ngoài danh sách này.
 - Điểm awarded_score của mỗi tiêu chí KHÔNG ĐƯỢC vượt quá max_score quy định của tiêu chí đó (nằm trong khoảng từ 0.0 đến max_score).
 - Điểm total_score_10 là tổng điểm awarded_score của các tiêu chí active (thang 10.0).
+- LƯU Ý PHÂN BIỆT "DECLARED_AI_USAGE" VÀ "SELF_WRITTEN_NO_AI":
+  + Tuyệt đối KHÔNG coi tiêu chí "SELF_WRITTEN_NO_AI" là thiếu khai báo hay khai báo đối phó; không trừ điểm học thuật chỉ vì sinh viên không dùng AI ở tiêu chí đó.
+  + Chấm điểm học thuật dựa trên chất lượng thực tế của mã nguồn so với yêu cầu đề bài.
+  + Chỉ đánh giá Prompt quality & Self-reflection trên các tiêu chí "DECLARED_AI_USAGE"; với các tiêu chí "SELF_WRITTEN_NO_AI" chỉ cảnh báo nếu phát hiện dấu hiệu bất thường rõ rệt do AI sinh ra mà không khai báo, còn lại ghi nhận là tự thực hiện thủ công hợp lệ trong "overall_verdict".
 ${topicsInstruction}
 - Trả về kết quả hoàn toàn bằng tiếng Việt có dấu.
 `);
@@ -873,7 +933,7 @@ ${topicsInstruction}
   // Nếu toàn bộ pool model đều bị 503 hoặc quá tải, kích hoạt khung thẩm định sư phạm dự phòng
   if (!response || !response.text) {
     console.error(`[Gemini Audit] Toàn bộ các model (${candidateModels.join(', ')}) đều quá tải/503. Kích hoạt Khung Thẩm Định Sư Phạm Dự Phòng.`);
-    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics });
+    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
   }
 
   let parsed;
@@ -881,11 +941,11 @@ ${topicsInstruction}
     parsed = JSON.parse(response.text);
   } catch (parseErr) {
     console.warn(`[Gemini Audit] Lỗi parse JSON từ Gemini response: ${parseErr.message}. Kích hoạt fallback.`);
-    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics });
+    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
   }
 
   // Áp dụng Guardrails để kiểm tra, ép trần max_score và tính tổng thang 10.0
-  const guardrailed = applyScoringGuardrails(parsed, finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed);
+  const guardrailed = applyScoringGuardrails(parsed, finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed, rubricAuditStats);
 
   // Chuẩn hóa viva_questions nếu có
   if (Array.isArray(guardrailed.viva_questions)) {
@@ -1268,7 +1328,7 @@ Hãy dựa vào tỷ lệ nộp bài để xác định đúng mode ("PROGRESS_R
  * Kích hoạt khi toàn bộ cụm máy chủ Gemini API gặp sự cố quá tải diện rộng (503 High Demand).
  * Đảm bảo hệ thống KHÔNG BAO GIỜ bị crash 500/503 và giảng viên luôn có dữ liệu chấm bài hoàn chỉnh.
  */
-function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '', aiAuditSummary = '', rubricConfigs = null, activeRubrics = null, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [] } = {}) {
+function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '', aiAuditSummary = '', rubricConfigs = null, activeRubrics = null, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null } = {}) {
   const DEFAULT_CONFIGS = [
     { criterion_key: 'PROBLEM_ABSTRACTION', criterion_name: 'Problem Abstraction & Solution Design', weight_percent: 20, is_enabled: true },
     { criterion_key: 'IMPLEMENTATION_QUALITY', criterion_name: 'Implementation & Code Quality', weight_percent: 30, is_enabled: true },
@@ -1447,7 +1507,7 @@ function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '
       : [],
   };
 
-  const guarded = applyScoringGuardrails(fallbackObj, finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed);
+  const guarded = applyScoringGuardrails(fallbackObj, finalActiveRubrics, aiDeclarationRequired && !noAiUsed, noAiUsed, rubricAuditStats);
   return sanitizeObjectStrings(guarded);
 }
 

@@ -85,16 +85,36 @@ async function extractTextFromStorageKey(fileKey, fileName) {
   return buffer.toString('utf-8');
 }
 
+function isResubmissionRequestedStatus(status) {
+  const s = String(status || '').toLowerCase().trim();
+  return (
+    s === 'resubmission_requested' ||
+    s === 'resubmit_requested' ||
+    s === 'resubmit requested' ||
+    s === 'resubmission requested'
+  );
+}
+
+function isEditableDraftOrResubmit(status) {
+  const s = String(status || '').toLowerCase().trim();
+  return s === 'draft' || isResubmissionRequestedStatus(s);
+}
+
 /**
  * Kiểm tra bài nộp đã được chấm điểm chính thức hay chưa.
- * Nếu giảng viên yêu cầu nộp lại (resubmit_requested), cho phép học sinh nộp lại.
+ * Nếu giảng viên yêu cầu nộp lại (resubmission_requested / resubmit_requested) hoặc đã nộp lại (resubmitted), cho phép học sinh chỉnh sửa & nộp lại.
  */
 function isSubmissionGraded(submission) {
   if (!submission) return false;
-  const status = String(submission.status || '').toLowerCase();
-  if (status === 'resubmit_requested') return false;
-  const score = submission.score;
-  return status === 'graded' || (score !== null && score !== undefined);
+  const status = String(submission.status || '').toLowerCase().trim();
+  if (isResubmissionRequestedStatus(status)) return false;
+  if (status === 'resubmitted' || submission.needs_regrade === true) return false;
+  const score = submission.score ?? submission.final_score;
+  return (
+    status === 'graded' ||
+    status === 'published' ||
+    (score !== null && score !== undefined && submission.is_published !== false)
+  );
 }
 
 const SubmissionService = {
@@ -238,7 +258,7 @@ const SubmissionService = {
         if (isSubmissionGraded(existingSubmission)) {
           throw new Error('SUBMISSION_GRADED_LOCKED');
         }
-        if (existingSubmission.status !== 'draft') {
+        if (!isEditableDraftOrResubmit(existingSubmission.status)) {
           throw new Error('SUBMISSION_LOCKED');
         }
 
@@ -304,12 +324,23 @@ const SubmissionService = {
     );
     if (!memberRows.length) throw new Error('NOT_ENROLLED_IN_CLASS');
 
-    // 2. Kiểm tra deadline
+    // 2. Kiểm tra bài nộp hiện tại (để mở khóa deadline nếu giảng viên đã Request Resubmit)
+    const preCheckSubmission = await SubmissionRepository.findByAssignmentAndStudent(
+      assignmentId,
+      tenant.userId,
+      tenant.schoolId
+    );
+    if (preCheckSubmission && isSubmissionGraded(preCheckSubmission)) {
+      throw new Error('SUBMISSION_GRADED_LOCKED');
+    }
+    const isRequestedResubmit = isResubmissionRequestedStatus(preCheckSubmission?.status);
+
+    // 2b. Kiểm tra deadline (bỏ qua nếu bài đang được GV yêu cầu nộp lại)
     const now = new Date();
     const deadline = new Date(assignment.deadline);
-    let status = 'submitted';
+    let status = isRequestedResubmit ? 'resubmitted' : 'submitted';
 
-    if (now > deadline) {
+    if (!isRequestedResubmit && now > deadline) {
       if (!assignment.allow_late_submission) {
         throw new Error('DEADLINE_PASSED_AND_LATE_SUBMISSION_NOT_ALLOWED');
       }
@@ -459,7 +490,9 @@ const SubmissionService = {
         const versionData = {
           files: effectiveFiles,
           note: effectiveNote,
-          status: (status === 'late' ? 'late' : 'resubmitted')
+          status: isResubmissionRequestedStatus(existingSubmission.status)
+            ? 'resubmitted'
+            : (status === 'late' ? 'late' : 'resubmitted')
         };
         result = await SubmissionRepository.addSubmissionVersion(
           existingSubmission.id,
@@ -612,7 +645,7 @@ const SubmissionService = {
   },
 
   /**
-   * Giảng viên/School Admin đánh giá bài nộp
+   * Giảng viên/School Admin đánh giá hoặc yêu cầu nộp lại bài (Request Resubmit)
    */
   async reviewSubmission(submissionId, body, tenant) {
     if (tenant.role !== 'lecturer' && tenant.role !== 'school_admin') {
@@ -633,12 +666,33 @@ const SubmissionService = {
         throw new Error('FORBIDDEN');
       }
     }
+
+    const reasonText = String(
+      body?.resubmit_reason || body?.reason || body?.note || body?.feedback || ''
+    ).trim();
+
+    const wantsResubmit =
+      isResubmissionRequestedStatus(body?.status) ||
+      (String(body?.status || '').toLowerCase() === 'submitted' && reasonText.length > 0);
+
+    if (wantsResubmit) {
+      return await SubmissionRepository.requestResubmit(submissionId, tenant.schoolId, reasonText);
+    }
+
     const updated = await SubmissionRepository.updateStatus(
       submissionId,
       tenant.schoolId,
       body.status
     );
     return updated;
+  },
+
+  async requestResubmit(submissionId, body, tenant) {
+    return await this.reviewSubmission(
+      submissionId,
+      { ...body, status: 'resubmission_requested' },
+      tenant
+    );
   },
 
   /**
@@ -1003,8 +1057,8 @@ const SubmissionService = {
         };
         result = await SubmissionRepository.createSubmissionWithVersion(submissionData, versionData, client);
       } else {
-        // Đã có bản ghi: kiểm tra khóa
-        if (existingSubmission.status !== 'draft') {
+        // Đã có bản ghi: kiểm tra khóa (cho phép draft hoặc resubmission_requested)
+        if (!isEditableDraftOrResubmit(existingSubmission.status)) {
           throw new Error('SUBMISSION_LOCKED');
         }
 
@@ -1155,8 +1209,8 @@ const SubmissionService = {
         };
         result = await SubmissionRepository.createSubmissionWithVersion(submissionData, versionData, client);
       } else {
-        // Đã có bản ghi: kiểm tra khóa
-        if (existingSubmission.status !== 'draft') {
+        // Đã có bản ghi: kiểm tra khóa (cho phép draft hoặc resubmission_requested)
+        if (!isEditableDraftOrResubmit(existingSubmission.status)) {
           throw new Error('SUBMISSION_LOCKED');
         }
 
@@ -1206,7 +1260,7 @@ const SubmissionService = {
       throw new Error('SUBMISSION_GRADED_LOCKED');
     }
 
-    if (submission.status !== 'draft') {
+    if (!isEditableDraftOrResubmit(submission.status)) {
       throw new Error('SUBMISSION_LOCKED');
     }
 
