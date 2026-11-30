@@ -1,11 +1,121 @@
 const ExcelJS = require('exceljs');
 const GradingRepository = require('./grading.repository');
-const { evaluateRubricWithGemini, generatePedagogicalFallbackResult, applyScoringGuardrails, filterAndRescaleRubricsForNonAi } = require('../../config/gemini.config');
+const {
+  evaluateRubricWithGemini,
+  evaluateRubricAuditOnlyWithGemini,
+  generateVivaQuestionsFromAstWithGemini,
+  generatePedagogicalFallbackResult,
+  applyScoringGuardrails,
+  filterAndRescaleRubricsForNonAi,
+} = require('../../config/gemini.config');
 const { normalizeAuditData, buildNormalizedRubricAuditForGrading } = require('../../utils/aiAuditHelper');
 const AssignmentRepository = require('../assignments/assignment.repository');
 const { DEFAULT_RUBRIC_CONFIGS } = require('../assignments/assignment.constants');
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+const MAIN_LOGIC_EXT_REGEX = /\.(java|js|jsx|ts|tsx|py|go|cpp|cs)$/i;
+const IGNORED_DIR_REGEX = /(^|\/)(node_modules|\.git|dist|build|\.next|out|target|bin|obj|coverage|__pycache__|\.venv|venv|\.idea|\.vscode)\//i;
+const IGNORED_FILE_REGEX = /(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock|cargo\.lock|poetry\.lock|\.min\.(js|css)|\.map|\.d\.ts|\.(png|jpe?g|gif|svg|ico|webp|bmp|pdf|woff2?|ttf|eot|mp4|mp3|zip|tar|gz|jar|class|exe|dll|so|dylib|pyc|o|a))$/i;
+const MAX_SOURCE_CONTEXT_CHARS = 12000;
+
+function isIgnoredEntry(filePath = '') {
+  const normalized = String(filePath).replace(/\\/g, '/');
+  return IGNORED_DIR_REGEX.test(normalized) || IGNORED_FILE_REGEX.test(normalized);
+}
+
+/**
+ * Rút gọn mã nguồn trước khi đưa vào prompt Gemini:
+ * - Loại bỏ block comment dài (/* ... *\/, docstring Python dài)
+ * - Loại bỏ khoảng trắng cuối dòng và dòng trống dư thừa
+ */
+function compactSourceCode(rawText = '') {
+  if (typeof rawText !== 'string' || !rawText) return '';
+  return rawText
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/"""[\s\S]{80,}?"""/g, '')
+    .replace(/'''[\s\S]{80,}?'''/g, '')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\r?\n\s*\r?\n+/g, '\n')
+    .trim();
+}
+
+/**
+ * Trích xuất AST summary nhẹ (imports, classes, functions) dùng chung cho ZIP và file đơn lẻ
+ */
+function extractAstSummary(text = '') {
+  const imports = [];
+  const classes = [];
+  const functions = [];
+
+  text.split('\n').forEach((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('import ') || trimmed.startsWith('from ') || trimmed.startsWith('package ') || trimmed.startsWith('using ') || trimmed.startsWith('#include ')) {
+      imports.push(trimmed);
+    }
+    const classMatch =
+      trimmed.match(/^(?:public\s+|protected\s+|private\s+)?(?:abstract\s+|final\s+)?class\s+([A-Za-z0-9_]+)/) ||
+      trimmed.match(/^(?:export\s+)?class\s+([A-Za-z0-9_]+)/) ||
+      trimmed.match(/^type\s+([A-Za-z0-9_]+)\s+struct\b/);
+    if (classMatch) classes.push(classMatch[1]);
+
+    const funcMatch =
+      trimmed.match(/^(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/) ||
+      trimmed.match(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(/) ||
+      trimmed.match(/^func\s+(?:\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(/) ||
+      trimmed.match(/(?:public|protected|private|static|\s)+[\w<>\[\]]+\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*\{?/);
+    if (funcMatch) functions.push(funcMatch[1]);
+  });
+
+  return {
+    imports: imports.slice(0, 15),
+    classes: classes.slice(0, 15),
+    functions: functions.slice(0, 20),
+  };
+}
+
+/**
+ * Chấm điểm ưu tiên file logic chính để đưa vào ngân sách 12,000 ký tự
+ */
+function scoreFilePriority(filePath = '', ast = { classes: [], functions: [] }) {
+  const p = String(filePath).replace(/\\/g, '/');
+  let score = 0;
+  if (/(src|app|core|service|controller|handler|model|entity|domain|api|routes|logic|algorithm)/i.test(p)) score += 50;
+  if (/(main|index|app|server|service|controller|manager|engine|solver)/i.test(p)) score += 30;
+  score += (ast.classes?.length || 0) * 5 + (ast.functions?.length || 0) * 3;
+  if (/(\.test\.|\.spec\.|__tests__|\/tests?\/|mock|fixture|config|constant|setup)/i.test(p)) score -= 40;
+  return score;
+}
+
+/**
+ * Giới hạn tổng ngữ cảnh mã nguồn gửi sang Gemini tối đa maxTotalChars (~12,000 ký tự),
+ * ưu tiên các file có logic xử lý chính.
+ */
+function applyContextBudget(codeContents = [], maxTotalChars = MAX_SOURCE_CONTEXT_CHARS) {
+  const sorted = [...codeContents].sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
+  const selected = [];
+  let remaining = maxTotalChars;
+
+  for (const item of sorted) {
+    if (remaining <= 200) break;
+    const perFileCap = Math.min(4000, remaining);
+    const compacted = compactSourceCode(item.rawText || item.sampleContent || '');
+    if (!compacted) continue;
+    const sampleContent = compacted.slice(0, perFileCap);
+    remaining -= sampleContent.length;
+    selected.push({
+      path: item.path,
+      size: item.size,
+      imports: item.imports || [],
+      classes: item.classes || [],
+      functions: item.functions || [],
+      sampleContent,
+    });
+  }
+
+  return selected;
+}
 
 /**
  * Kiểm tra lecturer có phải là giảng viên của class_id đó trong trường hiện tại không.
@@ -18,6 +128,7 @@ function assertLecturer(tenant, lecturerId) {
 
 /**
  * Trích xuất tập tin bài nộp, cấu trúc AST và Lịch sử Git commit thực tế
+ * (Đã tối ưu: chỉ đọc file logic chính, bỏ qua lock/config/ảnh/build, rút gọn & giới hạn ~12,000 ký tự)
  */
 async function extractSubmissionFiles(filesList) {
   let zipBuffer = null;
@@ -54,7 +165,7 @@ async function extractSubmissionFiles(filesList) {
       const zip = new AdmZip(zipBuffer);
       const entries = zip.getEntries();
       const fileTree = [];
-      const codeContents = [];
+      const rawCodeContents = [];
       let gitHistory = null;
 
       for (const entry of entries) {
@@ -84,65 +195,59 @@ async function extractSubmissionFiles(filesList) {
           });
           gitHistory = {
             totalCommits: commits.length,
-            commits
+            commits: commits.slice(-15)
           };
           continue;
         }
 
-        if (entry.entryName.includes('.git/')) continue;
+        if (isIgnoredEntry(entry.entryName)) continue;
+
+        if (!MAIN_LOGIC_EXT_REGEX.test(entry.entryName)) continue;
 
         fileTree.push({
           path: entry.entryName,
           size: entry.header.size
         });
 
-        const isCodeOrDoc = /\.(py|js|ts|tsx|jsx|java|cpp|cs|html|css|json|md|txt|sql|yml|yaml)$/i.test(entry.entryName);
-        if (isCodeOrDoc) {
-          const text = entry.getData().toString('utf8');
-          const imports = [];
-          const classes = [];
-          const functions = [];
-
-          text.split('\n').forEach(line => {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('import ') || trimmed.startsWith('from ')) {
-              imports.push(trimmed);
-            }
-            const classMatch = trimmed.match(/^(?:export\s+)?class\s+([A-Za-z0-9_]+)/);
-            if (classMatch) classes.push(classMatch[1]);
-            const funcMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/) || trimmed.match(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(/);
-            if (funcMatch) functions.push(funcMatch[1]);
-          });
-
-          codeContents.push({
-            path: entry.entryName,
-            size: entry.header.size,
-            imports: imports.slice(0, 20),
-            classes: classes.slice(0, 15),
-            functions: functions.slice(0, 25),
-            sampleContent: text.slice(0, 4000)
-          });
-        }
+        const text = entry.getData().toString('utf8');
+        const ast = extractAstSummary(text);
+        rawCodeContents.push({
+          path: entry.entryName,
+          size: entry.header.size,
+          ...ast,
+          priorityScore: scoreFilePriority(entry.entryName, ast),
+          rawText: text,
+        });
       }
 
+      const codeContents = applyContextBudget(rawCodeContents, MAX_SOURCE_CONTEXT_CHARS);
       return { fileTree, codeContents, gitHistory };
     } catch (zipErr) {
       console.warn('Lỗi giải nén ZIP bài nộp:', zipErr.message);
     }
   }
 
-  // Nếu không có file ZIP, kiểm tra danh sách file code / text đơn lẻ (ví dụ OrderService.java, .py, .js, .txt, .md, .docx...)
-  const CODE_DOC_REGEX = /\.(java|py|js|ts|tsx|jsx|c|cpp|cs|go|rs|php|rb|html|css|json|md|txt|sql|xml|yaml|yml|docx)$/i;
-  const standaloneFiles = (filesList || []).filter(f => 
-    CODE_DOC_REGEX.test(f.name || f.filename || f.key || '') && f.key
+  // Nếu không có file ZIP, ưu tiên danh sách file mã nguồn logic chính; chỉ fallback sang doc/text nếu không có file code nào
+  const standaloneLogicFiles = (filesList || []).filter(f =>
+    !isIgnoredEntry(f.name || f.filename || f.key || '') &&
+    MAIN_LOGIC_EXT_REGEX.test(f.name || f.filename || f.key || '') &&
+    f.key
   );
+  const fallbackDocRegex = /\.(md|txt|docx)$/i;
+  const standaloneFiles = standaloneLogicFiles.length > 0
+    ? standaloneLogicFiles
+    : (filesList || []).filter(f =>
+        !isIgnoredEntry(f.name || f.filename || f.key || '') &&
+        fallbackDocRegex.test(f.name || f.filename || f.key || '') &&
+        f.key
+      );
 
   if (standaloneFiles.length > 0) {
     try {
       const fileTree = [];
-      const codeContents = [];
+      const rawCodeContents = [];
 
-      for (const f of standaloneFiles) {
+      await Promise.all(standaloneFiles.map(async (f) => {
         const fileName = f.name || f.filename || f.key;
         try {
           const command = new GetObjectCommand({ Bucket: S3_BUCKET, Key: f.key });
@@ -171,40 +276,22 @@ async function extractSubmissionFiles(filesList) {
               size: buffer.length
             });
 
-            const imports = [];
-            const classes = [];
-            const functions = [];
-
-            text.split('\n').forEach(line => {
-              const trimmed = line.trim();
-              if (trimmed.startsWith('import ') || trimmed.startsWith('from ') || trimmed.startsWith('package ')) {
-                imports.push(trimmed);
-              }
-              const classMatch = trimmed.match(/^(?:public\s+|protected\s+|private\s+)?(?:abstract\s+|final\s+)?class\s+([A-Za-z0-9_]+)/) ||
-                                 trimmed.match(/^(?:export\s+)?class\s+([A-Za-z0-9_]+)/);
-              if (classMatch) classes.push(classMatch[1]);
-              const funcMatch = trimmed.match(/(?:public|protected|private|static|\s)+[\w<>\[\]]+\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*\{?/) ||
-                                trimmed.match(/^(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/) ||
-                                trimmed.match(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(/);
-              if (funcMatch) functions.push(funcMatch[1]);
-            });
-
-            codeContents.push({
+            const ast = extractAstSummary(text);
+            rawCodeContents.push({
               path: fileName,
               size: buffer.length,
-              imports: imports.slice(0, 20),
-              classes: classes.slice(0, 15),
-              functions: functions.slice(0, 25),
-              sampleContent: text.slice(0, 8000),
-              fullContent: text
+              ...ast,
+              priorityScore: scoreFilePriority(fileName, ast),
+              rawText: text,
             });
           }
         } catch (fErr) {
           console.warn(`[extractSubmissionFiles] Lỗi đọc file ${fileName}:`, fErr.message);
         }
-      }
+      }));
 
-      if (codeContents.length > 0) {
+      if (rawCodeContents.length > 0) {
+        const codeContents = applyContextBudget(rawCodeContents, MAX_SOURCE_CONTEXT_CHARS);
         return { fileTree, codeContents, gitHistory: null };
       }
     } catch (err) {
@@ -522,13 +609,27 @@ const GradingService = {
     assertLecturer(tenant, auditData.submission.lecturer_id);
 
     // 3. Nếu không force, kiểm tra Database xem đã có bản ghi snapshot evaluation chưa
+    let partialCachedEval = null;
     if (!force) {
       try {
         const existingEval = await GradingRepository.findAiEvaluationBySubmissionId(submissionId, tenant.schoolId);
+        if (existingEval) {
+          partialCachedEval = existingEval;
+        }
         if (existingEval && existingEval.evaluation_data) {
           const cachedData = typeof existingEval.evaluation_data === 'string'
             ? JSON.parse(existingEval.evaluation_data)
             : existingEval.evaluation_data;
+
+          // Đồng bộ viva_questions từ cột riêng nếu evaluation_data chưa có
+          if ((!Array.isArray(cachedData.viva_questions) || cachedData.viva_questions.length === 0) && existingEval.viva_questions) {
+            const parsedViva = typeof existingEval.viva_questions === 'string'
+              ? JSON.parse(existingEval.viva_questions)
+              : existingEval.viva_questions;
+            if (Array.isArray(parsedViva) && parsedViva.length > 0) {
+              cachedData.viva_questions = parsedViva;
+            }
+          }
 
           if (cachedData && cachedData.audit_integrity) {
             const rLevel = normalizeRiskLevel(cachedData.audit_integrity.risk_level || cachedData.audit_integrity.riskLevel || existingEval.risk_level);
@@ -588,27 +689,28 @@ const GradingService = {
     let gitHistoryStr = '';
 
     if (extractedData && extractedData.fileTree.length > 0) {
-      const filesOverview = extractedData.fileTree
+      const cappedTree = extractedData.fileTree.slice(0, 40);
+      const filesOverview = cappedTree
         .map(f => `- ${f.path} (${f.size} bytes)`)
-        .join('\n');
+        .join('\n') + (extractedData.fileTree.length > 40 ? `\n... và ${extractedData.fileTree.length - 40} tệp khác` : '');
 
       const codeSnippets = extractedData.codeContents
         .map(c => {
           return [
             `\n--- TỆP TIN: ${c.path} (${c.size} bytes) ---`,
-            c.imports.length > 0 ? `• Thư viện import: ${c.imports.join(', ')}` : '',
-            c.classes.length > 0 ? `• Các Class định nghĩa: ${c.classes.join(', ')}` : '',
-            c.functions.length > 0 ? `• Các Hàm chính: ${c.functions.join(', ')}` : '',
-            `• Đoạn mã nguồn trích xuất:\n${c.sampleContent}`
+            c.imports.length > 0 ? `• Import: ${c.imports.join(', ')}` : '',
+            c.classes.length > 0 ? `• Class: ${c.classes.join(', ')}` : '',
+            c.functions.length > 0 ? `• Hàm: ${c.functions.join(', ')}` : '',
+            `• Code:\n${c.sampleContent}`
           ].filter(Boolean).join('\n');
         })
         .join('\n\n');
 
       sourceCode = [
-        `[DANH SÁCH TẬP TIN NỘP BÀI TRONG GÓI DỰ ÁN (${extractedData.fileTree.length} tệp)]:`,
+        `[DANH SÁCH TẬP TIN LOGIC CHÍNH (${extractedData.fileTree.length} tệp)]:`,
         filesOverview,
         '',
-        `[CHI TIẾT MÃ NGUỒN VÀ AST SUMMARY]:`,
+        `[CHI TIẾT AST & MÃ NGUỒN RÚT GỌN]:`,
         codeSnippets
       ].join('\n');
 
@@ -638,13 +740,14 @@ const GradingService = {
         ? filesList.map((f, i) => `- Tệp ${i + 1}: ${f.name || f.filename || 'Tập tin'} (${f.size || 0} bytes)`).join('\n')
         : 'Không tìm thấy tệp đính kèm.';
 
-      const clientCode = clientContext.fileTextContent || clientContext.codeSnippet;
+      const rawClientCode = clientContext.fileTextContent || clientContext.codeSnippet || '';
+      const compactedClientCode = compactSourceCode(rawClientCode).slice(0, MAX_SOURCE_CONTEXT_CHARS);
       sourceCode = [
         `[DANH SÁCH TẬP TIN]:`,
         filesDescription,
         '',
         `[MÃ NGUỒN]:`,
-        clientCode || 'Mã nguồn đã được gửi qua client editor.'
+        compactedClientCode || 'Mã nguồn đã được gửi qua client editor.'
       ].join('\n');
 
       gitHistoryStr = 'Không tìm thấy thư mục .git trong bài nộp.';
@@ -835,42 +938,98 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
             ]
         );
 
-    // 8. Gọi hàm evaluateRubricWithGemini thẩm định đối soát chéo thực tế qua Gemini
+    // 8. Chạy song song (Promise.all): (1) Thanh tra AI Audit & Rubric và (2) Sinh 3 câu hỏi vấn đáp từ AST
+    // Mỗi bước hoàn thành sẽ tự động lưu cache từng phần xuống PostgreSQL ngay lập tức.
     const effectiveAuditStats = hasAiInteractionsInDb && rubricAuditStats.declaredAiCount === 0
       ? null
       : rubricAuditStats;
 
-    let result;
-    try {
-      result = await evaluateRubricWithGemini({
-        assignmentInfo,
-        sourceCode,
-        gitHistory: gitHistoryStr,
-        aiAuditSummary,
-        oralExamLogs,
-        activeRubrics: finalActiveRubrics,
-        rubricConfigs: finalActiveRubrics,
-        aiDeclarationRequired: isAiRequired && !isNoAiUsed,
-        noAiUsed: isNoAiUsed,
-        noAiNote: noAiNote,
-        courseTopics: auditData.courseTopics || [],
-        rubricAuditStats: effectiveAuditStats,
+    const geminiParams = {
+      assignmentInfo,
+      sourceCode,
+      gitHistory: gitHistoryStr,
+      aiAuditSummary,
+      oralExamLogs,
+      activeRubrics: finalActiveRubrics,
+      rubricConfigs: finalActiveRubrics,
+      aiDeclarationRequired: isAiRequired && !isNoAiUsed,
+      noAiUsed: isNoAiUsed,
+      noAiNote: noAiNote,
+      courseTopics: auditData.courseTopics || [],
+      rubricAuditStats: effectiveAuditStats,
+    };
+
+    const canPartialCache = Boolean(auditData.latestVersion && auditData.submission);
+    const cachedViva = (!force && partialCachedEval?.viva_questions)
+      ? (typeof partialCachedEval.viva_questions === 'string'
+          ? JSON.parse(partialCachedEval.viva_questions)
+          : partialCachedEval.viva_questions)
+      : null;
+
+    const auditPromise = evaluateRubricAuditOnlyWithGemini(geminiParams)
+      .catch((evalErr) => {
+        console.warn(`[ART-AI] evaluateRubricAuditOnlyWithGemini thất bại (${evalErr.status || evalErr.message}). Kích hoạt Fallback...`);
+        return generatePedagogicalFallbackResult(geminiParams);
+      })
+      .then(async (auditRes) => {
+        if (canPartialCache) {
+          const safeRisk = !isAiRequired ? 'low' : normalizeRiskLevel(
+            auditRes?.risk_level || auditRes?.audit_integrity?.riskLevel || auditRes?.audit_integrity?.risk_level || 'low'
+          );
+          const rawScore = Number(auditRes?.audit_integrity?.match_percentage);
+          const safeTransparency = !isAiRequired ? 100.0 : (Number.isFinite(rawScore) ? Math.max(0, Math.min(100, rawScore)) : 95.0);
+          GradingRepository.saveAiEvaluation({
+            school_id: tenant.schoolId,
+            submission_id: submissionId,
+            submission_version_id: auditData.latestVersion.id,
+            assignment_id: auditData.submission.assignment_id,
+            student_id: auditData.submission.student_id,
+            class_id: auditData.submission.class_id,
+            pattern: normalizePattern(auditRes?.pattern || 'collaborative_usage'),
+            risk_level: safeRisk,
+            transparency_score: safeTransparency,
+            summary: auditRes?.overall_verdict || auditRes?.ai_verdict || '',
+            evaluation_data: auditRes,
+            rubric_scores: auditRes?.rubric_scores || null,
+            viva_questions: null,
+            total_score: auditRes?.total_score_10 ?? auditRes?.total_score ?? null,
+            overall_verdict: auditRes?.overall_verdict || auditRes?.ai_verdict || ''
+          }).catch((e) => console.warn('[ART-AI] Partial save (Audit) failed:', e.message));
+        }
+        return auditRes;
       });
-    } catch (evalErr) {
-      console.warn(`[ART-AI] evaluateRubricWithGemini thất bại (${evalErr.status || evalErr.message}). Tự động kích hoạt Khung Thẩm Định Sư Phạm Dự Phòng...`);
-      result = generatePedagogicalFallbackResult({
-        assignmentInfo,
-        sourceCode,
-        aiAuditSummary,
-        activeRubrics: finalActiveRubrics,
-        rubricConfigs: finalActiveRubrics,
-        aiDeclarationRequired: isAiRequired && !isNoAiUsed,
-        noAiUsed: isNoAiUsed,
-        noAiNote: noAiNote,
-        courseTopics: auditData.courseTopics || [],
-        rubricAuditStats: effectiveAuditStats,
-      });
-    }
+
+    const vivaPromise = (Array.isArray(cachedViva) && cachedViva.length > 0
+      ? Promise.resolve(cachedViva)
+      : generateVivaQuestionsFromAstWithGemini(geminiParams)
+          .catch((vivaErr) => {
+            console.warn(`[ART-AI] generateVivaQuestionsFromAstWithGemini thất bại (${vivaErr.status || vivaErr.message}). Dùng fallback Viva...`);
+            const fb = generatePedagogicalFallbackResult(geminiParams);
+            return Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3) : [];
+          })
+          .then(async (vivaRes) => {
+            if (canPartialCache && Array.isArray(vivaRes) && vivaRes.length > 0) {
+              GradingRepository.saveAiEvaluation({
+                school_id: tenant.schoolId,
+                submission_id: submissionId,
+                submission_version_id: auditData.latestVersion.id,
+                assignment_id: auditData.submission.assignment_id,
+                student_id: auditData.submission.student_id,
+                class_id: auditData.submission.class_id,
+                viva_questions: vivaRes,
+              }).catch((e) => console.warn('[ART-AI] Partial save (Viva) failed:', e.message));
+            }
+            return vivaRes;
+          })
+    );
+
+    const [auditResult, vivaQuestions] = await Promise.all([auditPromise, vivaPromise]);
+    let result = {
+      ...auditResult,
+      viva_questions: Array.isArray(vivaQuestions) && vivaQuestions.length > 0
+        ? vivaQuestions
+        : (auditResult?.viva_questions || []),
+    };
 
     // BƯỚC 3: CƠ CHẾ PHÒNG VỆ HẬU KỲ (BACKEND SCORING GUARDRAILS)
     result = applyScoringGuardrails(result, finalActiveRubrics, isAiRequired && !isNoAiUsed, isNoAiUsed, effectiveAuditStats);
@@ -1122,5 +1281,14 @@ function normalizePattern(rawPattern) {
   }
   return 'collaborative_usage';
 }
+
+GradingService._astHelpers = {
+  isIgnoredEntry,
+  compactSourceCode,
+  extractAstSummary,
+  scoreFilePriority,
+  applyContextBudget,
+  MAX_SOURCE_CONTEXT_CHARS,
+};
 
 module.exports = GradingService;
