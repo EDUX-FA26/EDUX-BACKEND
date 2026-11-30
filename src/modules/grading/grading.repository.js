@@ -230,10 +230,19 @@ const GradingRepository = {
    */
   async findAiEvaluationBySubmissionId(submissionId, schoolId) {
     const query = `
-      SELECT *
-      FROM ai_evaluations
-      WHERE submission_id = $1 AND school_id = $2
-      ORDER BY created_at DESC
+      SELECT ae.*
+      FROM ai_evaluations ae
+      LEFT JOIN LATERAL (
+        SELECT id
+        FROM submission_versions
+        WHERE submission_id = $1 AND school_id = $2
+        ORDER BY is_latest DESC, version_no DESC, submitted_at DESC
+        LIMIT 1
+      ) lv ON TRUE
+      WHERE ae.submission_id = $1
+        AND ae.school_id = $2
+        AND (lv.id IS NULL OR ae.submission_version_id = lv.id)
+      ORDER BY ae.created_at DESC
       LIMIT 1
     `;
     const { rows } = await pool.query(query, [submissionId, schoolId]);
@@ -464,17 +473,31 @@ const GradingRepository = {
 
     let aiEvaluation = null;
     try {
-      const evalQuery = `
-        SELECT
-          pattern,
-          risk_level,
-          transparency_score,
-          summary
-        FROM ai_evaluations
-        WHERE submission_id = $1 AND school_id = $2
-        LIMIT 1
-      `;
-      const { rows: evalRows } = await pool.query(evalQuery, [submissionId, schoolId]);
+      const evalQuery = latestVersion?.id
+        ? `
+          SELECT
+            pattern,
+            risk_level,
+            transparency_score,
+            summary
+          FROM ai_evaluations
+          WHERE submission_id = $1 AND school_id = $2 AND submission_version_id = $3
+          ORDER BY created_at DESC
+          LIMIT 1
+        `
+        : `
+          SELECT
+            pattern,
+            risk_level,
+            transparency_score,
+            summary
+          FROM ai_evaluations
+          WHERE submission_id = $1 AND school_id = $2
+          ORDER BY created_at DESC
+          LIMIT 1
+        `;
+      const evalParams = latestVersion?.id ? [submissionId, schoolId, latestVersion.id] : [submissionId, schoolId];
+      const { rows: evalRows } = await pool.query(evalQuery, evalParams);
       aiEvaluation = evalRows[0] || null;
     } catch (e) {
       // Safe fallback - no crash if table query fails

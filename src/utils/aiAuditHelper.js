@@ -146,16 +146,31 @@ function normalizeDeclarationItem(item) {
   const hasPrompt = Boolean(prompt && prompt.trim().length > 0);
   const hasResponse = Boolean(response && response.trim().length > 0);
   const hasReflection = Boolean(reflection && reflection.trim().length > 0);
-  const hasDecision = Boolean(decision && decision.trim().length > 0 && decision.toLowerCase() !== 'not declared');
+  const normDecision = String(decision || '').trim().toLowerCase();
+  const hasDecision = Boolean(
+    normDecision.length > 0 &&
+    normDecision !== 'not declared' &&
+    normDecision !== 'not_declared' &&
+    normDecision !== 'chưa khai báo'
+  );
+  const normTool = String(tool || '').trim().toLowerCase();
+  const hasAiTool = Boolean(
+    normTool.length > 0 &&
+    normTool !== 'no_ai' &&
+    normTool !== 'not declared' &&
+    normTool !== 'not_declared' &&
+    normTool !== 'no ai used (self-written)' &&
+    normTool !== 'chưa khai báo'
+  );
 
   // Chỉ tính là hoàn thành khi ĐÃ ĐIỀN ĐỦ cả 3 mục text và đã chọn decision
   const isCompleted = hasPrompt && hasResponse && hasReflection && hasDecision;
-  const isPartiallyFilled = (hasPrompt || hasResponse || hasReflection || hasDecision) && !isCompleted;
+  const isPartiallyFilled = (hasPrompt || hasResponse || hasReflection || hasDecision || hasAiTool) && !isCompleted;
 
   // Nếu chưa có quyết định và chưa điền gì thì coi như Not Declared
-  const finalDecision = isCompleted || isPartiallyFilled
-    ? (decision || '')
-    : (decision || 'Not Declared');
+  const finalDecision = hasDecision
+    ? decision.trim()
+    : 'Not Declared';
 
   return {
     tool,
@@ -388,11 +403,161 @@ function normalizeAuditData(rawData) {
   };
 }
 
+const GRADING_CRITERIA_DEFS = [
+  { key: 'decomposition', name: 'Decomposition (Phân rã bài toán)' },
+  { key: 'pattern_recognition', altKey: 'pattern', name: 'Pattern Recognition (Nhận diện mẫu)' },
+  { key: 'abstraction', name: 'Abstraction (Trừu tượng hóa & Mô hình)' },
+  { key: 'algorithmic_thinking', altKey: 'algorithmic', name: 'Algorithmic Thinking (Tư duy thuật toán)' },
+  { key: 'reflection', name: 'Reflection (Phản tư & Đánh giá giải pháp)' },
+];
+
+const SELF_WRITTEN_NOTE =
+  'Sinh viên xác nhận tự thực hiện thủ công 100% ở tiêu chí này, không sử dụng công cụ AI';
+
+/**
+ * Kiểm tra một tiêu chí Rubric có khai báo sử dụng AI hay không.
+ * Các giá trị trống, "Not Declared", "NOT_DECLARED", "NO_AI", "No AI used (Self-written)"
+ * đều được coi là chưa sử dụng AI (tự thực hiện thủ công).
+ */
+function isCriterionDeclaredAiUsage(item, noAiUsed = false) {
+  if (noAiUsed || !item || typeof item !== 'object') return false;
+  const tool = String(item.tool || item.aiTool || item.ai_tool || item.ai_tool_used || '').trim();
+  const decision = String(item.decision || item.yourDecision || '').trim();
+  const prompt = String(item.prompt || item.prompt_used || item.promptUsed || '').trim();
+  const response = String(item.response || item.responseSummary || item.aiResponseSummary || item.ai_response_summary || '').trim();
+  const reflection = String(item.reflection || item.studentReflection || item.student_reflection || item.selfReflection || '').trim();
+
+  const normTool = tool.toLowerCase();
+  const isNoAiTool =
+    normTool === '' ||
+    normTool === 'no_ai' ||
+    normTool === 'not declared' ||
+    normTool === 'not_declared' ||
+    normTool === 'no ai used (self-written)' ||
+    normTool === 'chưa khai báo';
+
+  const normDecision = decision.toLowerCase();
+  const isNoDecision =
+    normDecision === '' ||
+    normDecision === 'not declared' ||
+    normDecision === 'not_declared' ||
+    normDecision === 'chưa khai báo';
+
+  return !isNoAiTool || !isNoDecision || prompt.length > 0 || response.length > 0 || reflection.length > 0;
+}
+
+/**
+ * Chuẩn hóa 5 tiêu chí Rubric của các Scope trước khi gửi sang Gemini AI Grading / Audit.
+ * - Tiêu chí có dùng AI -> status: "DECLARED_AI_USAGE" kèm aiToolUsed, decision, prompt, responseSummary, selfReflection.
+ * - Tiêu chí để trống / Not Declared / noAiUsed -> status: "SELF_WRITTEN_NO_AI" kèm ghi chú tự thực hiện.
+ * - Chỉ tính điểm trung bình hoàn thiện AI Audit trên số lượng tiêu chí DECLARED_AI_USAGE (tránh chia 0 khi = 0).
+ */
+function buildNormalizedRubricAuditForGrading({ scopes = [], noAiUsed = false } = {}) {
+  const effectiveScopes = Array.isArray(scopes) && scopes.length > 0
+    ? scopes
+    : [createEmptyScope(0, 'Khai báo tổng quan')];
+
+  const normalizedScopes = effectiveScopes.map((scope, sIdx) => {
+    const scopeTitle = scope.scope_title || scope.title || `Scope ${sIdx + 1}`;
+    const scopeDescription = scope.scope_description || scope.description || 'Chưa cung cấp mô tả kỹ thuật chi tiết.';
+    const decs = scope.declarations || {};
+
+    const criteria = GRADING_CRITERIA_DEFS.map((crit) => {
+      const raw = decs[crit.key] || (crit.altKey ? decs[crit.altKey] : null) || {};
+      if (isCriterionDeclaredAiUsage(raw, noAiUsed)) {
+        const aiToolUsed = String(raw.tool || raw.aiTool || raw.ai_tool || '').trim();
+        const rawDecision = String(raw.decision || raw.yourDecision || '').trim();
+        const normDec = rawDecision.toLowerCase();
+        const decision =
+          rawDecision && normDec !== 'not declared' && normDec !== 'not_declared'
+            ? rawDecision
+            : 'Chưa chọn quyết định';
+        const prompt = String(raw.prompt || raw.prompt_used || raw.promptUsed || '').trim();
+        const responseSummary = String(
+          raw.response || raw.responseSummary || raw.aiResponseSummary || raw.ai_response_summary || ''
+        ).trim();
+        const selfReflection = String(
+          raw.reflection || raw.studentReflection || raw.student_reflection || raw.selfReflection || ''
+        ).trim();
+
+        const filledParts = [
+          aiToolUsed && !['not declared', 'not_declared', 'no_ai'].includes(aiToolUsed.toLowerCase()),
+          decision !== 'Chưa chọn quyết định',
+          prompt.length > 0,
+          responseSummary.length > 0,
+          selfReflection.length > 0,
+        ].filter(Boolean).length;
+
+        return {
+          rubricKey: crit.key,
+          criteriaName: crit.name,
+          status: 'DECLARED_AI_USAGE',
+          aiToolUsed: aiToolUsed || 'Chưa chọn công cụ',
+          decision,
+          prompt,
+          responseSummary,
+          selfReflection,
+          completenessScore: Math.round((filledParts / 5) * 100),
+        };
+      }
+
+      return {
+        rubricKey: crit.key,
+        criteriaName: crit.name,
+        status: 'SELF_WRITTEN_NO_AI',
+        note: SELF_WRITTEN_NOTE,
+      };
+    });
+
+    return {
+      scopeTitle,
+      scopeDescription,
+      criteria,
+    };
+  });
+
+  const allEntries = normalizedScopes.flatMap((s) => s.criteria);
+  const declaredEntries = allEntries.filter((e) => e.status === 'DECLARED_AI_USAGE');
+  const selfWrittenEntries = allEntries.filter((e) => e.status === 'SELF_WRITTEN_NO_AI');
+
+  const declaredAiCount = declaredEntries.length;
+  const selfWrittenCount = selfWrittenEntries.length;
+  const totalCriteriaCount = allEntries.length;
+
+  // Tránh chia cho 0 khi sinh viên tự thực hiện 100% (declaredAiCount === 0)
+  const declaredCompletenessAvg = declaredAiCount > 0
+    ? Number(
+        (
+          declaredEntries.reduce((sum, entry) => sum + (Number(entry.completenessScore) || 0), 0) /
+          declaredAiCount
+        ).toFixed(2)
+      )
+    : 100.0;
+
+  const auditStatusLabel =
+    declaredAiCount === 0
+      ? '100% Tự thực hiện'
+      : `Khai báo AI ở ${declaredAiCount}/${totalCriteriaCount} tiêu chí; tự thực hiện thủ công ở ${selfWrittenCount}/${totalCriteriaCount} tiêu chí`;
+
+  return {
+    scopes: normalizedScopes,
+    declaredAiCount,
+    selfWrittenCount,
+    totalCriteriaCount,
+    declaredCompletenessAvg,
+    auditStatusLabel,
+  };
+}
+
 module.exports = {
   COMPUTATIONAL_THINKING_KEYS,
+  GRADING_CRITERIA_DEFS,
+  SELF_WRITTEN_NOTE,
   createDefaultDeclarations,
   createEmptyScope,
   normalizeAuditData,
   normalizeDeclarationsMap,
   normalizeDeclarationItem,
+  isCriterionDeclaredAiUsage,
+  buildNormalizedRubricAuditForGrading,
 };

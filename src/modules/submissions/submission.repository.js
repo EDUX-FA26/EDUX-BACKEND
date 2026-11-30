@@ -107,6 +107,8 @@ const SubmissionRepository = {
     const subQuery = `
       UPDATE submissions
       SET status = $1, submitted_at = NOW(), last_submitted_at = NOW(), updated_at = NOW(),
+          final_score = NULL,
+          published_at = NULL,
           no_ai_used = COALESCE($4, no_ai_used),
           no_ai_note = COALESCE($5, no_ai_note)
       WHERE id = $2 AND school_id = $3
@@ -163,6 +165,8 @@ const SubmissionRepository = {
     const updateSubQuery = `
       UPDATE submissions
       SET latest_version_no = $1, status = $2, last_submitted_at = NOW(), updated_at = NOW(),
+          final_score = NULL,
+          published_at = NULL,
           no_ai_used = COALESCE($5, no_ai_used),
           no_ai_note = COALESCE($6, no_ai_note)
       WHERE id = $3 AND school_id = $4
@@ -250,9 +254,17 @@ const SubmissionRepository = {
         LIMIT 1
       ) g ON TRUE
       LEFT JOIN LATERAL (
+        SELECT id as latest_ver_id
+        FROM submission_versions
+        WHERE submission_id = s.id AND school_id = s.school_id
+        ORDER BY is_latest DESC, version_no DESC, submitted_at DESC
+        LIMIT 1
+      ) lv ON TRUE
+      LEFT JOIN LATERAL (
         SELECT id, evaluation_data, rubric_scores, viva_questions, total_score, overall_verdict, evaluated_at
         FROM ai_evaluations
         WHERE submission_id = s.id AND school_id = s.school_id
+          AND (lv.latest_ver_id IS NULL OR submission_version_id = lv.latest_ver_id)
         ORDER BY created_at DESC
         LIMIT 1
       ) ae ON TRUE
