@@ -1,5 +1,6 @@
 const bcrypt = require("bcryptjs");
 const ExcelJS = require("exceljs");
+const { importError, readUserImportSheet } = require("./admin.import-workbook");
 const adminRepository = require("./admin.repository");
 const authRepository = require("../auth/auth.repository");
 const EmailService = require("../../config/email.config");
@@ -22,6 +23,40 @@ const schoolClassesRepository = require(
 );
 const { pool } = require("../../config/db.config");
 const { getSchoolSubscriptionUsage } = require("../schools/schoolSubscription.helper");
+
+const userImportColumns = {
+  fullName: ["full name", "ho va ten", "ho ten", "name"],
+  email: ["email", "dia chi email"],
+  role: ["role", "vai tro"],
+  studentCode: ["student code", "student id", "mssv", "ma sv", "ma sinh vien"],
+};
+
+const userImportRoles = new Map([
+  ["student", "student"], ["sinh vien", "student"],
+  ["lecturer", "lecturer"], ["giang vien", "lecturer"],
+  ["admin", "admin"], ["school_admin", "school_admin"],
+]);
+
+function normalizeImportLabel(label) {
+  return label.normalize("NFD").replace(/\p{M}/gu, "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function readUserImportColumns(sheet) {
+  const columns = {};
+  sheet.getRow(1).eachCell((cell, column) => {
+    const labels = cell.text.replace(/\([^)]*\)/g, "").split("/").map(normalizeImportLabel);
+    for (const [key, aliases] of Object.entries(userImportColumns)) {
+      if (!labels.some(label => aliases.includes(label))) continue;
+      if (columns[key]) throw importError(`Dòng 1 có cột trùng: ${cell.text}.`, "INVALID_IMPORT_HEADER");
+      columns[key] = column;
+    }
+  });
+  if (!columns.fullName || !columns.email) {
+    throw importError("Dòng 1 của sheet đầu tiên cần có cột Full Name (Họ và tên) và Email. Hãy chọn mẫu import Người dùng.", "INVALID_IMPORT_HEADER");
+  }
+  return columns;
+}
+
 const AdminService = {
 
   // 007D-3B — Create user / enroll existing identity
@@ -723,53 +758,49 @@ const AdminService = {
       throw Object.assign(new Error("Thiếu ngữ cảnh trường học"), { status: 400 });
     }
 
-    const workbook = new ExcelJS.Workbook();
-    const isZip = fileBuffer.length > 2 && fileBuffer[0] === 0x50 && fileBuffer[1] === 0x4B;
-    if (isZip) {
-      await workbook.xlsx.load(fileBuffer);
-    } else {
-      const { Readable } = require("stream");
-      await workbook.csv.read(Readable.from([fileBuffer.toString("utf8")]));
-    }
-    const sheet = workbook.worksheets[0];
-    if (!sheet) {
-      throw Object.assign(new Error("File không có worksheet dữ liệu"), { status: 400 });
-    }
+    const sheet = await readUserImportSheet(fileBuffer, filename);
+    if (!sheet) throw importError("File không có sheet dữ liệu.");
+    const columns = readUserImportColumns(sheet);
 
     const defaultPasswordPlain = "Edux@123";
-    const defaultPasswordHash = await bcrypt.hash(defaultPasswordPlain, 10);
-
     const records = [];
+    const invalidRows = [];
     sheet.eachRow((row, rowNumber) => {
-      if (rowNumber > 1) {
-        const fullName = row.getCell(1).value?.toString().trim();
-        const email = row.getCell(2).value?.toString().trim();
-        const role = row.getCell(3).value?.toString().trim()?.toLowerCase() || 'student';
-        const studentCode = row.getCell(4).value?.toString().trim();
+      if (rowNumber === 1) return;
+      const getText = key => columns[key] ? row.getCell(columns[key]).text.trim() : "";
+      const fullName = getText("fullName");
+      const email = getText("email");
+      const inputRole = normalizeImportLabel(getText("role"));
+      const role = inputRole ? userImportRoles.get(inputRole) : "student";
+      const studentCode = getText("studentCode");
 
-        if (fullName && email && email.includes('@')) {
-          records.push({
-            rowNumber,
-            full_name: fullName,
-            email,
-            role: ['student', 'lecturer', 'admin', 'school_admin'].includes(role) ? role : 'student',
-            student_code: studentCode || null,
-            defaultPasswordPlain,
-          });
-        }
+      let reason;
+      if (!fullName) reason = "Thiếu họ và tên.";
+      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) reason = "Địa chỉ email không hợp lệ.";
+      else if (!role) reason = "Vai trò không hợp lệ. Dùng student hoặc lecturer.";
+      if (reason) {
+        invalidRows.push({ row: rowNumber, email, status: "skipped", reason });
+        return;
       }
+      records.push({ rowNumber, full_name: fullName, email, role, student_code: studentCode || null, defaultPasswordPlain });
     });
 
     if (records.length === 0) {
-      throw Object.assign(new Error("Sheet không có dữ liệu người dùng hợp lệ"), { status: 400 });
+      const first = invalidRows[0];
+      throw importError(first ? `Dòng ${first.row}: ${first.reason}` : "Sheet chưa có dữ liệu người dùng.", "INVALID_IMPORT_ROWS");
     }
 
-    return await schoolUsersRepository.importSchoolUsers({
+    const result = await schoolUsersRepository.importSchoolUsers({
       schoolId: tenant.schoolId,
       actorUserId: tenant.userId,
       records,
-      defaultPasswordHash,
+      defaultPasswordHash: await bcrypt.hash(defaultPasswordPlain, 10),
     });
+    return {
+      ...result,
+      skippedUsers: result.skippedUsers + invalidRows.length,
+      results: [...result.results, ...invalidRows].sort((left, right) => left.row - right.row),
+    };
   },
 };
 

@@ -9,6 +9,7 @@ function validDates(start, end) {
 }
 
 const SemestersService = {
+  calendar: tenant => repository.calendar(tenant.schoolId),
   list: (filters, tenant) => repository.list({
     ...filters,
     schoolId: tenant.schoolId,

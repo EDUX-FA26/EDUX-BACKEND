@@ -18,6 +18,19 @@ const {
 
 const multer = require("multer");
 const upload = multer({ storage: multer.memoryStorage() });
+const uploadClassWorkbook = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+}).single("file");
+
+function readClassWorkbook(req, res, next) {
+  uploadClassWorkbook(req, res, error => {
+    if (error?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ success: false, message: "File khung đào tạo vượt quá 5 MB." });
+    }
+    next(error);
+  });
+}
 
 // Tất cả routes admin đều phải xác thực và có role admin
 
@@ -160,9 +173,9 @@ router.post(
 router.use(...schoolAdminOnly);
 
 // Import Excel để tự động tạo user và lớp
-router.post("/users/import", upload.single("file"), adminController.importExcel);
+router.post("/users/import", readClassWorkbook, adminController.importExcel);
 router.post("/users/import-list", upload.single("file"), adminController.importUsers);
-router.post("/classes/import", upload.single("file"), adminController.importExcel);
+router.post("/classes/import", readClassWorkbook, adminController.importExcel);
 router.post("/classes/auto-assign", upload.single("file"), adminController.importAutoAssignExcel);
 
 // UC — Lấy danh sách users (phục vụ giao diện quản lý)

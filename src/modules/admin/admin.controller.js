@@ -1,4 +1,6 @@
 const adminService = require("./admin.service");
+const { parseClassImport } = require("./admin.class-import");
+const { importSchoolClasses } = require("./admin.school-class-import.repository");
 
 const AdminController = {
 
@@ -100,7 +102,7 @@ const AdminController = {
 
 
   /**
-   * POST /api/admin/users/import
+   * POST /api/admin/classes/import (compatible alias: /api/admin/users/import)
    * Import dữ liệu từ Excel
    */
   async importExcel(req, res, next) {
@@ -109,11 +111,14 @@ const AdminController = {
         return res.status(400).json({ success: false, message: "Vui lòng đính kèm file Excel" });
       }
 
-      return res.status(501).json({
-        success: false,
-        code: "TENANT_IMPORT_NOT_READY",
-        message: "Import chưa được bật vì luồng Legacy chưa bảo đảm ghi dữ liệu theo school context.",
+      const workbook = await parseClassImport(req.file.buffer);
+      const data = await importSchoolClasses({
+        ...workbook,
+        schoolId: req.tenant.schoolId,
+        actorUserId: req.tenant.userId,
       });
+      res.set("Cache-Control", "no-store");
+      return res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
     }
@@ -464,12 +469,19 @@ AdminController.importUsers = async (req, res, next) => {
       req.file.originalname,
       req.tenant
     );
+    res.set("Cache-Control", "no-store");
     return res.status(200).json({
       success: true,
       message: `Đã import ${result.importedUsers} thành viên vào trường thành công`,
       data: result,
     });
   } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({
+        success: false,
+        message: "Có dữ liệu trùng hoặc vừa thay đổi. Vui lòng làm mới danh sách rồi nhập lại.",
+      });
+    }
     next(error);
   }
 };

@@ -37,6 +37,8 @@ router.get(
   controller.list
 );
 
+router.get('/current', controller.calendar);
+
 // Get semester details
 router.get(
   '/:id',

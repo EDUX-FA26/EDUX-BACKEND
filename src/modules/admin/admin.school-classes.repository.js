@@ -2,6 +2,7 @@
 "use strict";
 
 const { withTransaction } = require("../../config/db.config");
+const { withSchoolWrite } = require("./admin.school-write");
 const legacyRepository = require("./admin.repository");
 
 function httpError(message, status) {
@@ -17,52 +18,20 @@ async function createSchoolClass({
     throw httpError("School context is required", 400);
   }
 
-  return withTransaction(async (client) => {
-    // 1. Lock school and check its status.
-    const school = await client.query(
-      `
-      SELECT id
-      FROM public.schools
-      WHERE id = $1
-        AND status = 'active'
-      FOR UPDATE
-      `,
-      [schoolId]
-    );
-
-    if (!school.rowCount) {
-      throw httpError("Trường không hoạt động", 403);
-    }
-
-    // 2. Verify the actor is still School Admin.
-    const admin = await client.query(
-      `
-      SELECT 1
-      FROM public.school_memberships sm
-      JOIN public.users u
-        ON u.id = sm.user_id
-      WHERE sm.school_id = $1
-        AND sm.user_id = $2
-        AND sm.role = 'school_admin'
-        AND sm.status = 'active'
-        AND u.is_active = TRUE
-      LIMIT 1
-      `,
-      [schoolId, actorUserId]
-    );
-
-    if (!admin.rowCount) {
-      throw httpError("Không có quyền tạo lớp", 403);
-    }
+  return withSchoolWrite(async (client) => {
+    await requireSchoolAdminForWrite(client, schoolId, actorUserId);
 
     // 3. Semester must belong to this school.
     const semester = await client.query(
       `
-      SELECT id
+      SELECT id, is_active, is_locked,
+             (start_date AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::text AS start_day,
+             (end_date AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::text AS end_day
       FROM public.semesters
       WHERE id = $1
         AND school_id = $2
       LIMIT 1
+      FOR SHARE
       `,
       [data.semester_id, schoolId]
     );
@@ -73,6 +42,9 @@ async function createSchoolClass({
         400
       );
     }
+    const term = semester.rows[0];
+    if (!term.is_active || term.is_locked) throw httpError("Học kỳ đã đóng hoặc bị khóa.", 409);
+    const startDay = data.start_date || term.start_day;
 
     // 4. Subject must belong to this school.
     const subject = await client.query(
@@ -83,6 +55,7 @@ async function createSchoolClass({
         AND school_id = $2
         AND is_active = TRUE
       LIMIT 1
+      FOR SHARE
       `,
       [data.subject_id, schoolId]
     );
@@ -122,15 +95,21 @@ async function createSchoolClass({
 
     // 6. Reuse only the legacy schedule generator,
     // not the legacy database-writing method.
-    const { scheduleText, sessions } =
+    const { scheduleText, sessions: plannedSessions } =
       legacyRepository.buildClassSessionsSchedule({
         scheduleText:
           data.schedule_text ||
           "T3 (09:30-11:45) • T5 (07:00-09:15)",
-        startDateStr:
-          data.start_date || "2026-09-08",
+        startDateStr: startDay,
         totalSlots: data.total_slots ?? 20,
+        timezoneOffsetMinutes: 420,
       });
+    const termStart = Date.parse(`${term.start_day}T00:00:00+07:00`);
+    const termEnd = Date.parse(`${term.end_day}T23:59:59.999+07:00`);
+    const sessions = plannedSessions.filter(slot => {
+      const timestamp = Date.parse(slot.learning_date);
+      return timestamp >= termStart && timestamp <= termEnd;
+    });
 
     // 7. Insert class with explicit school_id.
     const created = await client.query(
@@ -162,7 +141,7 @@ async function createSchoolClass({
 
     // 8. Create sessions in the SAME transaction
     // and explicitly assign school_id.
-    for (const slot of sessions) {
+    if (sessions.length) {
       await client.query(
         `
         INSERT INTO public.sessions (
@@ -175,16 +154,14 @@ async function createSchoolClass({
           slot_time,
           is_published
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+        SELECT $1, $2, session_no, title, note, learning_date, slot_time, TRUE
+        FROM jsonb_to_recordset($3::jsonb)
+          AS r(session_no int, title text, note text, learning_date timestamptz, slot_time text)
         `,
         [
           schoolId,
           classRow.id,
-          slot.session_no,
-          slot.title,
-          slot.note,
-          slot.learning_date,
-          slot.slot_time,
+          JSON.stringify(sessions),
         ]
       );
     }
@@ -909,6 +886,7 @@ async function removeSchoolClassStudent({
 
 
 module.exports = {
+  requireSchoolAdminForWrite,
   createSchoolClass,
   updateSchoolClass,
   deleteSchoolClass,

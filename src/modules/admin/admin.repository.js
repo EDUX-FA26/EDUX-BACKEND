@@ -471,6 +471,7 @@ const AdminRepository = {
     startDateStr = '2026-09-08',
     totalSlots = 20,
     explicitSlots = [],
+    timezoneOffsetMinutes,
   } = {}) {
     const count = Math.max(1, Math.min(60, Number(totalSlots) || 20));
     const rawSchedule = String(scheduleText || 'T3 (09:30-11:45) • T5 (07:00-09:15)').trim();
@@ -606,9 +607,14 @@ const AdminRepository = {
           ? 'Week 1 Exercises — Giới thiệu đề cương môn học, quy định lớp học và bài tập tuần 1'
           : `Week ${weekNo} Exercises — Bài tập thực hành và thảo luận nhóm Slot ${slotNo}`;
 
+      const learningTimestamp = Number.isFinite(timezoneOffsetMinutes)
+        ? Date.UTC(learningDate.getFullYear(), learningDate.getMonth(), learningDate.getDate(),
+          learningDate.getHours(), learningDate.getMinutes()) - timezoneOffsetMinutes * 60_000
+        : learningDate.getTime();
+
       sessions.push({
         session_no: slotNo,
-        learning_date: learningDate.toISOString(),
+        learning_date: new Date(learningTimestamp).toISOString(),
         slot_time: slotTime,
         title: exp?.title || defaultTitle,
         note: exp?.content || exp?.note || defaultNote,

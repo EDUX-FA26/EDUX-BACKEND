@@ -180,12 +180,14 @@ const getSystemStats = async (schoolId, userId, role) => {
       `SELECT
         sem.code AS semester_code,
         sem.name AS semester_name,
+        sem.start_date AS semester_start_date,
         COUNT(DISTINCT c.id)::int AS class_count,
         COUNT(DISTINCT cm.student_id)::int AS student_count,
         COUNT(DISTINCT a.id)::int AS assignment_count
       FROM classes c
-      JOIN semesters sem ON c.semester_id = sem.id
-      LEFT JOIN class_members cm ON cm.class_id = c.id
+      JOIN semesters sem ON c.semester_id = sem.id AND sem.school_id = c.school_id
+      LEFT JOIN class_members cm ON cm.class_id = c.id AND cm.school_id = c.school_id
+        AND (cm.status IS NULL OR cm.status = 'active')
       LEFT JOIN assignments a ON a.class_id = c.id
       WHERE c.school_id = $1 ${lecturerFilter}
       GROUP BY sem.id, sem.code, sem.name, sem.start_date
@@ -201,8 +203,8 @@ const getSystemStats = async (schoolId, userId, role) => {
         COUNT(DISTINCT sub.id)::int AS subject_count,
         COUNT(DISTINCT c.id)::int AS class_count
       FROM classes c
-      JOIN subjects sub ON sub.id = c.subject_id
-      JOIN departments d ON d.id = sub.department_id
+      JOIN subjects sub ON sub.id = c.subject_id AND sub.school_id = c.school_id
+      JOIN departments d ON d.id = sub.department_id AND d.school_id = sub.school_id
       WHERE c.school_id = $1 ${lecturerFilter}
       GROUP BY d.id, d.code, d.name
       ORDER BY subject_count DESC, class_count DESC, d.code ASC

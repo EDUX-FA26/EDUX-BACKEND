@@ -1,9 +1,30 @@
 const { pool, withTransaction } = require('../../config/db.config');
 
 const columns = ['code', 'name', 'academic_year', 'start_date', 'end_date'];
+const todayInVietnam = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh')::date";
+const termStartDay = "(semesters.start_date AT TIME ZONE 'Asia/Ho_Chi_Minh')::date";
+const termEndDay = "(semesters.end_date AT TIME ZONE 'Asia/Ho_Chi_Minh')::date";
+const openTerm = 'semesters.is_active = TRUE AND semesters.is_locked = FALSE';
+const inSession = `${openTerm} AND ${todayInVietnam} BETWEEN ${termStartDay} AND ${termEndDay}`;
 
 const SemestersRepository = {
-  async list({ schoolId, page, limit, search, is_active, is_current, is_locked }) {
+  async calendar(schoolId) {
+    const { rows } = await pool.query(`
+      SELECT
+        (SELECT row_to_json(term) FROM (
+          SELECT id, code, name, start_date, end_date FROM public.semesters
+          WHERE school_id = $1 AND ${inSession}
+          ORDER BY is_current DESC NULLS LAST, start_date DESC, id LIMIT 1
+        ) term) AS current,
+        (SELECT row_to_json(term) FROM (
+          SELECT id, code, name, start_date, end_date FROM public.semesters
+          WHERE school_id = $1 AND ${openTerm} AND ${termStartDay} > ${todayInVietnam}
+          ORDER BY start_date ASC, id LIMIT 1
+        ) term) AS upcoming`, [schoolId]);
+    return rows[0];
+  },
+
+  async list({ schoolId, page, limit, search, is_active, is_current, is_locked, in_session }) {
     const values = [schoolId];
     const where = ['semesters.school_id = $1'];
     if (search) {
@@ -22,11 +43,12 @@ const SemestersRepository = {
       values.push(is_locked === 'true');
       where.push(`semesters.is_locked = $${values.length}`);
     }
+    if (in_session === 'true') where.push(inSession);
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const count = await pool.query(`SELECT COUNT(*)::int AS total FROM semesters ${clause}`, values);
     values.push(limit, (page - 1) * limit);
     const rows = await pool.query(
-      `SELECT semesters.*,
+      `SELECT semesters.*, (${inSession}) AS is_in_session,
               (SELECT COUNT(*)::int FROM classes c WHERE c.semester_id = semesters.id AND c.school_id = semesters.school_id AND c.is_active = true) AS class_count,
               (SELECT COUNT(DISTINCT cm.student_id)::int FROM classes c JOIN class_members cm ON cm.class_id = c.id AND cm.school_id = c.school_id WHERE c.semester_id = semesters.id AND c.school_id = semesters.school_id AND c.is_active = true AND (cm.status IS NULL OR cm.status = 'active')) AS student_count
        FROM semesters ${clause} ORDER BY start_date DESC, id LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -69,7 +91,7 @@ const SemestersRepository = {
   async transition(id, action, schoolId) {
     return withTransaction(async client => {
       // Serialize all status changes, including activation of different semesters.
-      await client.query('SELECT pg_advisory_xact_lock(824771)');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 824771))', [schoolId]);
       const { rows } = await client.query(
         'SELECT * FROM semesters WHERE id = $1 AND school_id = $2 FOR UPDATE',
         [id, schoolId]

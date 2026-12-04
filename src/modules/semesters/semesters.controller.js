@@ -5,6 +5,7 @@ const wrap = handler => async (req, res, next) => {
 };
 
 module.exports = {
+  calendar: wrap(async (req, res) => res.json({ success: true, data: await service.calendar(req.tenant) })),
   list: wrap(async (req, res) => {
     const result = await service.list(req.validatedQuery, req.tenant);
     res.json({ success: true, ...result, pagination: { page: req.validatedQuery.page, limit: req.validatedQuery.limit, total: result.total } });

@@ -1,6 +1,8 @@
 
 "use strict";
 
+const { randomUUID } = require("node:crypto");
+const { withSchoolWrite } = require("./admin.school-write");
 const {
   pool,
   withTransaction,
@@ -202,7 +204,7 @@ async function createSchoolUser({
   data,
   passwordHash,
 }) {
-  return withTransaction(async (client) => {
+  return withSchoolWrite(async (client) => {
     await requireSchoolAdmin(
       client,
       schoolId,
@@ -558,151 +560,119 @@ async function updateSchoolUser({
 // BATCH IMPORT USERS INTO TENANT WITH QUOTA CHECK
 // =============================================
 
-async function importSchoolUsers({
-  schoolId,
-  actorUserId,
-  records,
-  defaultPasswordHash,
-}) {
-  return withTransaction(async (client) => {
+async function importSchoolUsers({ schoolId, actorUserId, records, defaultPasswordHash }) {
+  return withSchoolWrite(async client => {
     await requireSchoolAdmin(client, schoolId, actorUserId);
 
-    // Count net new student memberships this batch will add before modifying DB
-    const seenNewStudents = new Set();
-    for (const record of records) {
-      const normalizedRole = normalizeSchoolRole(record.role || "student");
-      if (normalizedRole !== "student") continue;
-      const email = record.email.trim().toLowerCase();
-      if (seenNewStudents.has(email)) continue;
-
-      const existingMember = await client.query(
-        `
-        SELECT 1
-        FROM public.users u
-        JOIN public.school_memberships sm
-          ON sm.user_id = u.id AND sm.school_id = $1
-        WHERE LOWER(u.email) = LOWER($2)
-        LIMIT 1
-        `,
-        [schoolId, email]
-      );
-
-      if (!existingMember.rowCount) {
-        seenNewStudents.add(email);
-      }
+    const input = records.map(record => ({
+      ...record,
+      email: record.email.trim().toLowerCase(),
+      role: normalizeSchoolRole(record.role || "student"),
+    }));
+    const emails = [...new Set(input.map(record => record.email))];
+    const { rows: accounts } = await client.query(`
+      SELECT u.id, lower(u.email) AS email, u.is_active, sm.user_id IS NOT NULL AS is_member
+      FROM public.users u
+      LEFT JOIN public.school_memberships sm ON sm.school_id = $1 AND sm.user_id = u.id
+      WHERE lower(u.email) = ANY($2::text[])`, [schoolId, emails]);
+    const accountByEmail = new Map();
+    const ambiguousEmails = new Set();
+    for (const account of accounts) {
+      if (accountByEmail.has(account.email)) ambiguousEmails.add(account.email);
+      accountByEmail.set(account.email, account);
     }
 
-    if (seenNewStudents.size > 0) {
-      await assertStudentQuotaAvailable(client, schoolId, seenNewStudents.size);
-    }
+    const { rows: departments } = await client.query(`
+      SELECT id::text FROM public.departments
+      WHERE school_id = $1 AND id::text = ANY($2::text[])`,
+    [schoolId, input.flatMap(record => record.department_id ? [record.department_id.toLowerCase()] : [])]);
+    const departmentIds = new Set(departments.map(row => row.id));
 
+    const { rows: members } = await client.query(`
+      SELECT student_code, staff_code FROM public.school_member_profiles
+      WHERE school_id = $1 AND (student_code = ANY($2::text[]) OR staff_code = ANY($3::text[]))`,
+    [schoolId, input.flatMap(record => record.student_code ? [record.student_code] : []),
+      input.flatMap(record => record.staff_code ? [record.staff_code] : [])]);
+    const studentCodes = new Set(members.map(row => row.student_code));
+    const staffCodes = new Set(members.map(row => row.staff_code));
+    const addedEmails = new Set();
     const results = [];
-    const credentials = [];
-    let importedUsers = 0;
+    const accepted = [];
 
-    for (const record of records) {
-      const email = record.email.trim().toLowerCase();
-      const role = normalizeSchoolRole(record.role || "student");
+    for (const record of input) {
+      const { email, role, rowNumber } = record;
+      const account = accountByEmail.get(email);
+      const studentCode = role === "student" ? record.student_code || null : null;
+      const staffCode = role === "lecturer" ? record.staff_code || null : null;
+      const departmentId = record.department_id?.toLowerCase() || null;
+      let reason;
+      if (ambiguousEmails.has(email)) reason = "Có nhiều tài khoản trùng email không phân biệt hoa/thường.";
+      else if (account && !account.is_active) reason = "Tài khoản toàn cục đang bị khóa.";
+      else if (account?.is_member || addedEmails.has(email)) reason = "Tài khoản đã là thành viên của trường hoặc bị lặp trong file.";
+      else if (email.length > 255 || record.full_name.length > 255 ||
+          studentCode?.length > 100 || staffCode?.length > 100) reason = "Email, tên hoặc mã thành viên vượt độ dài cho phép.";
+      else if (departmentId && !departmentIds.has(departmentId)) reason = "Khoa không thuộc trường hiện tại.";
+      else if (studentCode && studentCodes.has(studentCode)) reason = "Mã sinh viên đã tồn tại trong trường hoặc trong file.";
+      else if (staffCode && staffCodes.has(staffCode)) reason = "Mã giảng viên/nhân viên đã tồn tại trong trường hoặc trong file.";
 
-      await client.query("SAVEPOINT admin_school_user_import");
-      try {
-        const existingUser = await client.query(
-          `SELECT id, is_active FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-          [email]
-        );
-
-        let userId;
-        let isNewAccount = false;
-
-        if (existingUser.rowCount > 0) {
-          if (!existingUser.rows[0].is_active) {
-            await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
-            await client.query("RELEASE SAVEPOINT admin_school_user_import");
-            results.push({ row: record.rowNumber, email, status: "skipped", reason: "Tài khoản toàn cục đang bị khóa" });
-            continue;
-          }
-          userId = existingUser.rows[0].id;
-        } else {
-          const baseUsername = (record.username || email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g, "");
-          const username = `${baseUsername}_${Math.floor(100 + Math.random() * 900)}`;
-          const created = await client.query(
-            `
-            INSERT INTO public.users (email, username, password_hash, role, is_active, must_change_password)
-            VALUES ($1, $2, $3, 'student', TRUE, TRUE)
-            RETURNING id
-            `,
-            [email, username, defaultPasswordHash]
-          );
-          userId = created.rows[0].id;
-          isNewAccount = true;
-
-          await client.query(
-            `
-            INSERT INTO public.user_profiles (user_id, full_name)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO NOTHING
-            `,
-            [userId, record.full_name]
-          );
-        }
-
-        const membership = await client.query(
-          `SELECT 1 FROM public.school_memberships WHERE school_id = $1 AND user_id = $2 LIMIT 1`,
-          [schoolId, userId]
-        );
-
-        if (membership.rowCount > 0) {
-          await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
-          await client.query("RELEASE SAVEPOINT admin_school_user_import");
-          results.push({ row: record.rowNumber, email, status: "skipped", reason: "Tài khoản đã là thành viên của trường" });
-          continue;
-        }
-
-        await checkSchoolProfileFields(client, {
-          schoolId,
-          userId,
-          studentCode: role === "student" ? (record.student_code || null) : null,
-          staffCode: role === "lecturer" ? (record.staff_code || null) : null,
-          departmentId: record.department_id || null,
-        });
-
-        await client.query(
-          `INSERT INTO public.school_memberships (school_id, user_id, role, status) VALUES ($1, $2, $3, 'active')`,
-          [schoolId, userId, role]
-        );
-
-        await client.query(
-          `
-          INSERT INTO public.school_member_profiles (school_id, user_id, student_code, staff_code, department_id)
-          VALUES ($1, $2, $3, $4, $5)
-          `,
-          [
-            schoolId,
-            userId,
-            role === "student" ? (record.student_code || null) : null,
-            role === "lecturer" ? (record.staff_code || null) : null,
-            record.department_id || null,
-          ]
-        );
-
-        await client.query("RELEASE SAVEPOINT admin_school_user_import");
-        importedUsers++;
-        if (isNewAccount) {
-          credentials.push({ email, role, password: record.defaultPasswordPlain || "Edux@123" });
-        }
-        results.push({ row: record.rowNumber, email, status: "created" });
-      } catch (err) {
-        await client.query("ROLLBACK TO SAVEPOINT admin_school_user_import");
-        await client.query("RELEASE SAVEPOINT admin_school_user_import");
-        results.push({ row: record.rowNumber, email, status: "skipped", reason: err.message });
+      if (reason) {
+        results.push({ row: rowNumber, email, status: "skipped", reason });
+        continue;
       }
+
+      addedEmails.add(email);
+      if (studentCode) studentCodes.add(studentCode);
+      if (staffCode) staffCodes.add(staffCode);
+      const id = account?.id || randomUUID();
+      const usernameBase = (record.username || email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 60) || "user";
+      accepted.push({
+        id, email, role,
+        full_name: record.full_name, student_code: studentCode, staff_code: staffCode, department_id: departmentId,
+        isNewAccount: !account, username: `${usernameBase}_${id}`,
+        password: record.defaultPasswordPlain || "Edux@123",
+      });
+      results.push({ row: rowNumber, email, status: "created" });
     }
 
+    await assertStudentQuotaAvailable(client, schoolId, accepted.filter(record => record.role === "student").length);
+    const newAccounts = accepted.filter(record => record.isNewAccount);
+    if (newAccounts.length) {
+      const identities = newAccounts.map(({ id, email, username, full_name }) => ({ id, email, username, full_name }));
+      await client.query(`
+        WITH input AS (
+          SELECT * FROM jsonb_to_recordset($1::jsonb) AS r(id uuid, email text, username text, full_name text)
+        ), created AS (
+          INSERT INTO public.users (id, email, username, password_hash, role, is_active, must_change_password)
+          SELECT id, email, username, $2, 'student', TRUE, TRUE FROM input ORDER BY email
+          RETURNING id
+        )
+        INSERT INTO public.user_profiles (user_id, full_name)
+        SELECT created.id, input.full_name FROM created JOIN input USING (id)`,
+      [JSON.stringify(identities), defaultPasswordHash]);
+    }
+    if (accepted.length) {
+      const profiles = accepted.map(({ id, role, student_code, staff_code, department_id }) => (
+        { id, role, student_code, staff_code, department_id }
+      ));
+      await client.query(`
+        WITH input AS (
+          SELECT * FROM jsonb_to_recordset($2::jsonb)
+            AS r(id uuid, role text, student_code text, staff_code text, department_id uuid)
+        ), enrolled AS (
+          INSERT INTO public.school_memberships (school_id, user_id, role, status)
+          SELECT $1, id, role, 'active' FROM input
+          RETURNING user_id
+        )
+        INSERT INTO public.school_member_profiles (school_id, user_id, student_code, staff_code, department_id)
+        SELECT $1, id, student_code, staff_code, department_id FROM input
+        JOIN enrolled ON enrolled.user_id = input.id`,
+      [schoolId, JSON.stringify(profiles)]);
+    }
     return {
-      importedUsers,
-      skippedUsers: results.length - importedUsers,
+      importedUsers: accepted.length,
+      skippedUsers: results.length - accepted.length,
       results,
-      credentials,
+      credentials: newAccounts.map(({ email, role, password }) => ({ email, role, password })),
     };
   });
 }
