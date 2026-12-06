@@ -1,9 +1,10 @@
 
 const math = require('mathjs');
 
-function fail(code) {
+function fail(code, details = null) {
   const error = new Error(code);
   error.status = 502;
+  error.mathDetails = details;
   throw error;
 }
 
@@ -213,17 +214,34 @@ function checkFiniteLimit(item, check) {
 }
 
 function detectKind(question) {
-  const text = String(question).toLowerCase();
+  const text = String(question || '')
+    .normalize('NFC')
+    .trim()
+    .toLowerCase();
 
-  if (text.includes('đạo hàm')) {
+  // Ưu tiên yêu cầu tính toán trực tiếp.
+  if (/^(?:hãy\s+)?(?:tính|tìm|xác định)\s+đạo hàm/.test(text)) {
     return 'derivative';
   }
 
+  if (/^(?:hãy\s+)?(?:tính|tìm|xác định)\s+(?:nguyên hàm|tích phân bất định)/.test(text)) {
+    return 'antiderivative';
+  }
+
+  if (/^(?:hãy\s+)?(?:tính|tìm|xác định)\s+giới hạn/.test(text)) {
+    return 'limit';
+  }
+
+  // Giữ cơ chế nhận diện dự phòng.
   if (
     text.includes('nguyên hàm') ||
     text.includes('tích phân bất định')
   ) {
     return 'antiderivative';
+  }
+
+  if (text.includes('đạo hàm')) {
+    return 'derivative';
   }
 
   if (
@@ -236,49 +254,80 @@ function detectKind(question) {
   return null;
 }
 
+
 function checkAdvancedMathQuestion(item) {
   const detected = detectKind(item.question);
+  const check = item.mathCheck;
 
-  // Không thuộc Toán cao cấp được hỗ trợ.
-  if (!detected && !item.mathCheck) {
+  const supportedKinds = [
+    'derivative',
+    'antiderivative',
+    'limit'
+  ];
+
+  // Không phải dạng toán cần xác minh.
+  if (!detected && !check) {
     return;
   }
 
-  const check = item.mathCheck;
-
+  // Kiểm tra metadata.
   if (
     !check ||
+    typeof check !== 'object' ||
+    Array.isArray(check) ||
+    !supportedKinds.includes(check.kind) ||
     check.kind !== detected ||
     typeof check.expression !== 'string' ||
+    !check.expression.trim() ||
     !Array.isArray(item.options) ||
     item.options.length !== 4
   ) {
-    fail('AI_MATH_METADATA_REQUIRED');
+    fail('AI_MATH_METADATA_REQUIRED', {
+      detectedKind: detected,
+      receivedKind: supportedKinds.includes(check?.kind)
+        ? check.kind
+        : null,
+      hasMathCheck: Boolean(check),
+      hasExpression:
+        typeof check?.expression === 'string' &&
+        Boolean(check.expression.trim()),
+      optionsCount: Array.isArray(item.options)
+        ? item.options.length
+        : 0
+    });
   }
 
   let correctKeys;
 
-  if (
-    check.kind === 'derivative' ||
-    check.kind === 'antiderivative'
-  ) {
-    correctKeys = checkDerivativeOrIntegral(item, check);
+  switch (check.kind) {
+    case 'derivative':
+    case 'antiderivative':
+      correctKeys = checkDerivativeOrIntegral(item, check);
+      break;
 
-  } else if (check.kind === 'limit') {
-    correctKeys = checkFiniteLimit(item, check);
+    case 'limit':
+      correctKeys = checkFiniteLimit(item, check);
+      break;
 
-  } else {
-    fail('AI_MATH_UNSUPPORTED_TYPE');
+    default:
+      fail('AI_MATH_UNSUPPORTED_TYPE');
   }
 
   if (correctKeys.length !== 1) {
-    fail('AI_MULTIPLE_OR_NO_CORRECT_OPTIONS');
+    fail('AI_MULTIPLE_OR_NO_CORRECT_OPTIONS', {
+      kind: check.kind,
+      correctKeys
+    });
   }
 
   if (correctKeys[0] !== item.answer) {
-    fail('AI_WRONG_CORRECT_OPTION');
+    fail('AI_WRONG_CORRECT_OPTION', {
+      expectedAnswer: correctKeys[0],
+      receivedAnswer: item.answer
+    });
   }
 }
+
 
 module.exports = {
   checkAdvancedMathQuestion
