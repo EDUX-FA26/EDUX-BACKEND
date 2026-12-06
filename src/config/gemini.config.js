@@ -889,87 +889,17 @@ ${topicsInstruction}
   };
 
   const concisePrompt = `${prompt}\n\nLƯU Ý TỐC ĐỘ & ĐỘ SÚC TÍCH: Trả lời ngắn gọn, đi thẳng vào trọng tâm kỹ thuật (mỗi comment 1-2 câu, overall_verdict 2-3 câu).`;
-  async function callGeminiJsonPool({ prompt, systemInstruction, responseSchema, maxOutputTokens = 2048, temperature = 0.1, auditKey, tag = 'Gemini JSON' }) {
-    // Ưu tiên key chính (đã chạy ổn ở luồng AI cá nhân hóa) trước, sau đó mới fallback sang key audit
-    const candidateKeys = Array.from(
-      new Set([
-        process.env.GEMINI_API_KEY,
-        auditKey,
-        process.env.GEMINI_API_KEY_AUDIT,
-        process.env.GEMINI_API_KEY_PRE_CHECK_SUBMIT,
-      ].filter(Boolean))
-    );
 
-    if (candidateKeys.length === 0) return null;
+  const parsed = await callGeminiJsonPool({
+    prompt: concisePrompt,
+    systemInstruction,
+    responseSchema: rubricAuditResponseSchema,
+    maxOutputTokens: 2048,
+    temperature: 0.1,
+    auditKey,
+    tag: 'Gemini Audit',
+  });
 
-    const generateConfig = {
-      ...(systemInstruction ? { systemInstruction } : {}),
-      temperature,
-      maxOutputTokens,
-      responseMimeType: "application/json",
-      responseSchema,
-      safetySettings: [
-        {
-          category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-          threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-        },
-        {
-          category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-          threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-        },
-      ],
-    };
-
-    const primaryModel = normalizeGeminiModel(
-      process.env.GEMINI_MODEL_AUDIT || process.env.GEMINI_MODEL,
-      "gemini-3.5-flash-lite"
-    );
-
-    // Chỉ dùng 2 model lite tốc độ cao nhất để tránh vượt timeout 60s
-    const candidateModels = Array.from(
-      new Set([
-        primaryModel,
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash-lite",
-      ])
-    ).slice(0, 2);
-
-    let response = null;
-
-    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-      const currentModel = candidateModels[mIdx];
-      const currentKey = candidateKeys[mIdx % candidateKeys.length];
-      const currentAi = await getGeminiClient(currentKey);
-
-      try {
-        console.log(`[ART-AI Debug] >>> [${tag}] Model: "${currentModel}" | KeyIndex: ${mIdx % candidateKeys.length}`);
-        response = await callGeminiWithRetry(() => currentAi.models.generateContent({
-          model: currentModel,
-          contents: prompt,
-          config: generateConfig,
-        }), 2, 600);
-
-        if (response && response.text) {
-          break;
-        }
-      } catch (err) {
-        const status = err?.status || err?.statusCode || err?.code || "UNKNOWN";
-        console.warn(`[${tag}] Model "${currentModel}" lỗi (${status}): ${String(err?.message || err).slice(0, 250)}`);
-      }
-    }
-
-    if (!response || !response.text) {
-      console.error(`[${tag}] Toàn bộ model (${candidateModels.join(', ')}) đều lỗi.`);
-      return null;
-    }
-
-    try {
-      return JSON.parse(response.text);
-    } catch (parseErr) {
-      console.warn(`[${tag}] Lỗi parse JSON từ Gemini response: ${parseErr.message}`);
-      return null;
-    }
-  }
 
   if (!parsed) {
     return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
