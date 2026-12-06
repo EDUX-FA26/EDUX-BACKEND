@@ -894,7 +894,7 @@ ${topicsInstruction}
     prompt: concisePrompt,
     systemInstruction,
     responseSchema: rubricAuditResponseSchema,
-    maxOutputTokens: 2048,
+    maxOutputTokens: 8192,
     temperature: 0.1,
     auditKey,
     tag: 'Gemini Audit',
@@ -943,30 +943,39 @@ ${topicsInstruction}
 /**
  * Helper dùng chung gọi Gemini pool với JSON schema, ưu tiên gemini-3.5-flash-lite để đạt tốc độ cao
  */
-async function callGeminiJsonPool({ prompt, systemInstruction, responseSchema, maxOutputTokens = 2048, temperature = 0.1, auditKey, tag = 'Gemini JSON' }) {
-  const effectiveKey = auditKey || process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
-  if (!effectiveKey) return null;
 
-  const generateConfig = {
-    ...(systemInstruction ? { systemInstruction } : {}),
-    temperature,
-    maxOutputTokens,
-    responseMimeType: "application/json",
-    responseSchema,
-    safetySettings: [
-      {
-        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-      },
-      {
-        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-      },
-    ],
-  };
+async function callGeminiJsonPool({
+  prompt,
+  systemInstruction,
+  responseSchema,
+  maxOutputTokens = 8192,
+  temperature = 0.1,
+  auditKey,
+  tag = 'Gemini JSON'
+}) {
+  const effectiveKey =
+    auditKey ||
+    process.env.GEMINI_API_KEY_AUDIT ||
+    process.env.GEMINI_API_KEY;
+
+  if (!effectiveKey) {
+    console.error(`[${tag}] GEMINI_API_KEY_MISSING`);
+    return null;
+  }
+
+  // Ưu tiên API key chuyên dụng của chức năng.
+  const candidateKeys = Array.from(
+    new Set([
+      effectiveKey,
+      process.env.GEMINI_API_KEY,
+      process.env.GEMINI_API_KEY_AUDIT,
+      process.env.GEMINI_API_KEY_PRE_CHECK_SUBMIT,
+    ].filter(Boolean))
+  );
 
   const primaryModel = normalizeGeminiModel(
-    process.env.GEMINI_MODEL_AUDIT || process.env.GEMINI_MODEL,
+    process.env.GEMINI_MODEL_AUDIT ||
+    process.env.GEMINI_MODEL,
     "gemini-3.5-flash-lite"
   );
 
@@ -978,48 +987,241 @@ async function callGeminiJsonPool({ prompt, systemInstruction, responseSchema, m
     ])
   );
 
-  const candidateKeys = [
-    process.env.GEMINI_API_KEY_AUDIT,
-    process.env.GEMINI_API_KEY,
-    process.env.GEMINI_API_KEY_PRE_CHECK_SUBMIT
-  ].filter(Boolean);
+  const baseGenerateConfig = {
+    ...(systemInstruction
+      ? { systemInstruction }
+      : {}),
 
-  let response = null;
+    temperature,
+    maxOutputTokens,
 
-  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+    responseMimeType: "application/json",
+    responseSchema,
+
+    safetySettings: [
+      {
+        category:
+          HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+
+        threshold:
+          HarmBlockThreshold.BLOCK_ONLY_HIGH,
+      },
+      {
+        category:
+          HarmCategory.HARM_CATEGORY_HARASSMENT,
+
+        threshold:
+          HarmBlockThreshold.BLOCK_ONLY_HIGH,
+      },
+    ],
+  };
+
+  let lastError = null;
+
+  for (
+    let mIdx = 0;
+    mIdx < candidateModels.length;
+    mIdx++
+  ) {
     const currentModel = candidateModels[mIdx];
-    const currentKey = candidateKeys[mIdx % candidateKeys.length] || effectiveKey;
-    const currentAi = await getGeminiClient(currentKey);
+
+    const currentKey =
+      candidateKeys[mIdx % candidateKeys.length];
+
+    const generateConfig = {
+      ...baseGenerateConfig,
+    };
+
+    // Kiểm soát ngân sách suy luận Gemini 3.5.
+    if (currentModel.startsWith("gemini-3.5-")) {
+      generateConfig.thinkingConfig = {
+        thinkingLevel: "LOW",
+      };
+    }
 
     try {
-      console.log(`[ART-AI Debug] >>> [${tag}] Đang gọi Gemini Model: "${currentModel}" [thử ${mIdx + 1}/${candidateModels.length}]`);
-      response = await callGeminiWithRetry(() => currentAi.models.generateContent({
-        model: currentModel,
-        contents: prompt,
-        config: generateConfig,
-      }), 2, 800);
+      const currentAi =
+        await getGeminiClient(currentKey);
 
-      if (response && response.text) {
-        break;
+      console.log(
+        `[ART-AI Debug] >>> [${tag}]`,
+        {
+          model: currentModel,
+          attempt: `${mIdx + 1}/${candidateModels.length}`,
+          maxOutputTokens,
+          thinkingLevel:
+            generateConfig.thinkingConfig
+              ?.thinkingLevel || "DEFAULT"
+        }
+      );
+
+      const startedAt = Date.now();
+
+      const response = await callGeminiWithRetry(
+        () => currentAi.models.generateContent({
+          model: currentModel,
+          contents: prompt,
+          config: generateConfig,
+        }),
+        2,
+        800
+      );
+
+      const finishReason =
+        response?.candidates?.[0]?.finishReason;
+
+      const usage = response?.usageMetadata;
+
+      const rawText = String(
+        response?.text || ""
+      ).trim();
+
+      console.log(`[${tag}] Response metadata:`, {
+        model: currentModel,
+        durationMs: Date.now() - startedAt,
+        finishReason: finishReason || "UNKNOWN",
+        promptTokens: usage?.promptTokenCount,
+        thinkingTokens: usage?.thoughtsTokenCount,
+        outputTokens: usage?.candidatesTokenCount,
+        totalTokens: usage?.totalTokenCount,
+        responseLength: rawText.length
+      });
+
+      // Không chấp nhận phản hồi bị cắt hoặc bị chặn.
+      if (
+        finishReason &&
+        finishReason !== "STOP"
+      ) {
+        lastError = new Error(
+          `GEMINI_FINISH_REASON_${finishReason}`
+        );
+
+        console.warn(
+          `[${tag}] Response chưa hoàn chỉnh: ${finishReason}`
+        );
+
+        continue;
       }
+
+      if (!rawText) {
+        lastError = new Error(
+          "GEMINI_EMPTY_RESPONSE"
+        );
+
+        console.warn(
+          `[${tag}] Gemini trả về nội dung rỗng`
+        );
+
+        continue;
+      }
+
+      // Loại bỏ Markdown fence nếu có.
+      const cleanedText = rawText
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "")
+        .trim();
+
+      let parsed;
+
+      try {
+        parsed = JSON.parse(cleanedText);
+      } catch (parseErr) {
+        lastError = parseErr;
+
+        console.warn(
+          `[${tag}] JSON parse failed:`,
+          {
+            model: currentModel,
+            finishReason,
+            responseLength: cleanedText.length,
+            errorType: parseErr.name
+          }
+        );
+
+        // JSON lỗi thì chuyển sang model kế tiếp.
+        continue;
+      }
+
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        lastError = new Error(
+          "GEMINI_INVALID_JSON_OBJECT"
+        );
+
+        console.warn(
+          `[${tag}] JSON không đúng cấu trúc object`
+        );
+
+        continue;
+      }
+
+      // Kiểm tra các trường bắt buộc cấp cao nhất.
+      const requiredFields =
+        responseSchema?.required || [];
+
+      const missingFields =
+        requiredFields.filter(
+          field =>
+            !Object.prototype.hasOwnProperty.call(
+              parsed,
+              field
+            ) ||
+            parsed[field] === null ||
+            parsed[field] === undefined
+        );
+
+      if (missingFields.length > 0) {
+        lastError = new Error(
+          "GEMINI_REQUIRED_FIELDS_MISSING"
+        );
+
+        console.warn(
+          `[${tag}] Thiếu trường bắt buộc:`,
+          missingFields
+        );
+
+        continue;
+      }
+
+      console.log(
+        `[${tag}] JSON validation successful: ${currentModel}`
+      );
+
+      return parsed;
+
     } catch (err) {
-      const status = err?.status || err?.statusCode || 503;
-      console.warn(`[${tag}] Model "${currentModel}" lỗi (${status} - ${err.message?.slice(0, 100)}). Chuyển model tiếp theo...`);
+      lastError = err;
+
+      const status =
+        err?.status ||
+        err?.statusCode ||
+        err?.code ||
+        "UNKNOWN";
+
+      console.warn(
+        `[${tag}] Model "${currentModel}" failed`,
+        {
+          status,
+          errorType: err?.name || "Error"
+        }
+      );
     }
   }
 
-  if (!response || !response.text) {
-    console.error(`[${tag}] Toàn bộ model (${candidateModels.join(', ')}) đều quá tải/lỗi.`);
-    return null;
-  }
+  console.error(
+    `[${tag}] All Gemini models failed`,
+    {
+      models: candidateModels,
+      errorType: lastError?.name || "Error"
+    }
+  );
 
-  try {
-    return JSON.parse(response.text);
-  } catch (parseErr) {
-    console.warn(`[${tag}] Lỗi parse JSON từ Gemini response: ${parseErr.message}`);
-    return null;
-  }
+  return null;
 }
+
 
 /**
  * 2a. Hàm chuyên biệt sinh ĐÚNG 3 câu hỏi vấn đáp Viva từ AST & mã nguồn thực tế (chạy song song với Audit Rubric)
@@ -1070,7 +1272,7 @@ ${sourceCode || 'Không có mã nguồn.'}`;
   const parsed = await callGeminiJsonPool({
     prompt: vivaPrompt,
     responseSchema: vivaSchema,
-    maxOutputTokens: 1536,
+    maxOutputTokens: 4096,
     temperature: 0.2,
     auditKey,
     tag: 'Gemini AST Viva',
