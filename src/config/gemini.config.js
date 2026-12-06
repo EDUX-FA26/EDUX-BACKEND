@@ -44,14 +44,53 @@ function normalizeGeminiModel(
   return fallback;
 }
 
+
 async function getGeminiClient(apiKey = process.env.GEMINI_API_KEY) {
   const key = apiKey || process.env.GEMINI_API_KEY;
-  if (!clients.has(key)) {
-    clients.set(key, new GoogleGenAI({ apiKey: key }));
+
+  const endpoint = process.env.GEMINI_API_ENDPOINT
+    ?.trim()
+    .replace(/\/+$/, "");
+
+  const gatewayToken =
+    process.env.CLOUDFLARE_AI_GATEWAY_TOKEN?.trim();
+
+  if (!key) {
+    throw new Error("GEMINI_API_KEY_MISSING");
   }
 
-  return clients.get(key);
+  const cacheKey = JSON.stringify([key, endpoint || "direct"]);
+
+  if (!clients.has(cacheKey)) {
+    const options = {
+      apiKey: key,
+    };
+
+    if (endpoint) {
+      if (!gatewayToken) {
+        throw new Error("CLOUDFLARE_AI_GATEWAY_TOKEN_MISSING");
+      }
+
+      options.httpOptions = {
+        baseUrl: endpoint,
+        headers: {
+          "cf-aig-authorization": `Bearer ${gatewayToken}`,
+          "cf-aig-collect-log": "false",
+          "cf-aig-skip-cache": "true",
+        },
+      };
+
+      console.log("[Gemini] Using Cloudflare AI Gateway");
+    } else {
+      console.log("[Gemini] Using direct Google API");
+    }
+
+    clients.set(cacheKey, new GoogleGenAI(options));
+  }
+
+  return clients.get(cacheKey);
 }
+
 
 /**
  * Helper: Bọc hàm gọi Gemini API với cơ chế Retry Exponential Backoff & Jitter
