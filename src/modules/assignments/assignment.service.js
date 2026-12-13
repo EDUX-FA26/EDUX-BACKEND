@@ -432,12 +432,13 @@ const AssignmentService = {
     // Visibility Control theo Role:
     let finalRubricConfigs;
     if (tenant.role === 'student') {
-      // Sinh viên: Chỉ lọc các tiêu chí đang bật (is_enabled === true) và LOẠI BỎ HOÀN TOÀN weight_percent
+      // Sinh viên: Lọc các tiêu chí đang bật (is_enabled === true) và giữ nguyên trọng số weight_percent để đồng bộ 1-1
       finalRubricConfigs = rawRubricConfigs
         .filter(c => c.is_enabled !== false)
-        .map(({ weight_percent, ...rest }) => ({
-          ...rest,
-          is_enabled: true
+        .map(c => ({
+          ...c,
+          is_enabled: true,
+          weight_percent: Number(c.weight_percent)
         }));
     } else {
       // Giảng viên / Admin: Trả về đầy đủ danh sách kèm is_enabled và weight_percent

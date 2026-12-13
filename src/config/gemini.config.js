@@ -272,38 +272,50 @@ function isAiSpecificCriterion(criterion) {
 }
 
 /**
- * Loại bỏ các tiêu chí thuần về AI Audit và quy đổi lại trọng số / trần điểm cho các tiêu chí chuyên môn còn lại về đúng tổng 10.0 điểm
+ * Trong mô hình 5 tiêu chí mới (Decomposition -> Reflection), tất cả đều là tiêu chí chuyên môn & tư duy giải quyết vấn đề.
+ * Khi sinh viên chọn không dùng AI toàn bài (Zero-AI), giữ nguyên toàn bộ danh sách tiêu chí đang bật của bài tập
+ * và tính max_score theo đúng trọng số gốc về thang 10.0đ (không loại bỏ tiêu chí nào).
  * @param {Array} rubrics
  * @returns {Array}
  */
 function filterAndRescaleRubricsForNonAi(rubrics) {
+  const defaultFive = [
+    { criterion_key: 'DECOMPOSITION', criterion_name: 'Decomposition', weight_percent: 20, max_score: 2.0, is_enabled: true },
+    { criterion_key: 'PATTERN_RECOGNITION', criterion_name: 'Pattern Recognition', weight_percent: 20, max_score: 2.0, is_enabled: true },
+    { criterion_key: 'ABSTRACTION', criterion_name: 'Abstraction', weight_percent: 25, max_score: 2.5, is_enabled: true },
+    { criterion_key: 'ALGORITHMIC_THINKING', criterion_name: 'Algorithmic Thinking', weight_percent: 25, max_score: 2.5, is_enabled: true },
+    { criterion_key: 'REFLECTION', criterion_name: 'Reflection', weight_percent: 10, max_score: 1.0, is_enabled: true },
+  ];
+
   if (!Array.isArray(rubrics) || rubrics.length === 0) {
-    return [
-      { criterion_key: 'PROBLEM_ABSTRACTION', criterion_name: 'Problem Abstraction & Solution Design', weight_percent: 30, max_score: 3.0, is_enabled: true },
-      { criterion_key: 'IMPLEMENTATION_QUALITY', criterion_name: 'Implementation & Code Quality', weight_percent: 40, max_score: 4.0, is_enabled: true },
-      { criterion_key: 'CRITICAL_EVALUATION', criterion_name: 'Critical Evaluation & Verification', weight_percent: 30, max_score: 3.0, is_enabled: true },
-    ];
+    return defaultFive;
   }
 
-  const nonAi = rubrics.filter((c) => !isAiSpecificCriterion(c) && c.is_enabled !== false);
-  if (nonAi.length === 0) {
-    return [
-      { criterion_key: 'PROBLEM_ABSTRACTION', criterion_name: 'Problem Abstraction & Solution Design', weight_percent: 30, max_score: 3.0, is_enabled: true },
-      { criterion_key: 'IMPLEMENTATION_QUALITY', criterion_name: 'Implementation & Code Quality', weight_percent: 40, max_score: 4.0, is_enabled: true },
-      { criterion_key: 'CRITICAL_EVALUATION', criterion_name: 'Critical Evaluation & Verification', weight_percent: 30, max_score: 3.0, is_enabled: true },
-    ];
+  const enabled = rubrics.filter((c) => c.is_enabled !== false);
+  if (enabled.length === 0) {
+    return defaultFive;
   }
 
-  const sumWeight = nonAi.reduce((acc, c) => acc + (Number(c.weight_percent) || (c.max_score ? Number(c.max_score * 10) : 20)), 0);
+  const sumWeight = enabled.reduce((acc, c) => acc + (Number(c.weight_percent) || (c.max_score ? Number(c.max_score * 10) : 0)), 0);
+  if (Math.abs(sumWeight - 100) < 0.01) {
+    return enabled.map((c) => {
+      const w = Number(c.weight_percent) || (c.max_score ? Number(c.max_score * 10) : 20);
+      return {
+        ...c,
+        weight_percent: w,
+        max_score: Number(((w / 100) * 10).toFixed(2)),
+      };
+    });
+  }
+
   let runningWeight = 0;
-
-  return nonAi.map((c, idx) => {
+  return enabled.map((c, idx) => {
     const rawWeight = Number(c.weight_percent) || (c.max_score ? Number(c.max_score * 10) : 20);
     let rescaledWeight;
-    if (idx === nonAi.length - 1) {
+    if (idx === enabled.length - 1) {
       rescaledWeight = Number((100 - runningWeight).toFixed(1));
     } else {
-      rescaledWeight = sumWeight > 0 ? Number(((rawWeight / sumWeight) * 100).toFixed(1)) : Number((100 / nonAi.length).toFixed(1));
+      rescaledWeight = sumWeight > 0 ? Number(((rawWeight / sumWeight) * 100).toFixed(1)) : Number((100 / enabled.length).toFixed(1));
       runningWeight += rescaledWeight;
     }
     const rescaledMax = Number(((rescaledWeight / 100) * 10).toFixed(2));
@@ -392,7 +404,7 @@ QUY TẮC BẮT BUỘC VỀ RUBRIC:
 
 QUY TẮC NGHIỆP VỤ ĐỐI VỚI TIÊU CHÍ TỰ THỰC HIỆN THỦ CÔNG ("SELF_WRITTEN_NO_AI"):${coverageContext}
 1. KHÔNG PHẠT LỖI "KHAI BÁO THIẾU": Tuyệt đối KHÔNG coi các tiêu chí có trạng thái "SELF_WRITTEN_NO_AI" (để mặc định Not Declared / không dùng AI) là "thiếu khai báo", "bỏ sót" hay "khai báo đối phó". Việc sinh viên chỉ dùng AI ở một số tiêu chí (1–3 tiêu chí) và tự thực hiện thủ công các tiêu chí còn lại là HOÀN TOÀN HỢP LỆ và được khuyến khích.
-2. CHẤM ĐIỂM HỌC THUẬT ĐỘC LẬP TRÊN SẢN PHẨM: Chấm điểm từng tiêu chí Rubric dựa trên chất lượng chuyên môn thực tế của mã nguồn / bài nộp đối chiếu với yêu cầu đề bài, bất kể tiêu chí đó là "DECLARED_AI_USAGE" hay "SELF_WRITTEN_NO_AI".
+2. CHẤM ĐIỂM KẾT HỢP CHẤT LƯỢNG BÀI NỘP & TÍNH TRUNG THỰC TẠI TỪNG TIÊU CHÍ: Chấm điểm từng tiêu chí Rubric dựa trên sự kết hợp giữa chất lượng bài nộp (mã nguồn/tài liệu) đối chiếu với yêu cầu đề bài VÀ tính trung thực, minh bạch của khai báo AI Audit Log ngay tại tiêu chí đó (dù là "DECLARED_AI_USAGE" hay "SELF_WRITTEN_NO_AI").
 3. ĐỐI SOÁT CHÉO THÔNG MINH THEO TỪNG NHÓM TIÊU CHÍ:
    - Chỉ đánh giá mức độ minh bạch, chất lượng câu lệnh & tư duy phản biện (Prompt quality, Self-reflection, ai_transparency_index, match_percentage) trên NHỮNG TIÊU CHÍ CÓ TRẠNG THÁI "DECLARED_AI_USAGE".
    - Với những tiêu chí "SELF_WRITTEN_NO_AI": nếu bài làm tự nhiên, nhất quán thì ghi nhận rõ trong nhận xét/overall_verdict là sinh viên tự thực hiện thủ công hợp lệ. CHỈ đưa ra cảnh báo cho Giảng viên (và gợi ý câu hỏi vấn đáp Viva) nếu phát hiện DẤU HIỆU BẤT THƯỜNG RÕ RỆT trong bài nộp cho thấy phần đó thực chất do AI viết nhưng sinh viên không khai báo.
@@ -483,14 +495,7 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
     }
   });
 
-  // Nếu sinh viên tự làm 100% không dùng AI: Khóa điểm các tiêu chí AI về 0 để không bị cộng dồn vượt quá trần
-  if (noAiUsed) {
-    rubric_scores.ai_interaction = 0;
-    rubric_scores.reflection = 0;
-    rubric_scores.metacognitive_reflection = 0;
-    rubric_scores.algorithmic_thinking = 0;
-    rubric_scores.algorithmic = 0;
-  }
+  // Trong bộ 5 tiêu chí chuẩn mới (Decomposition -> Reflection), tất cả đều được giữ nguyên ở chế độ Zero-AI nên không khóa điểm về 0.
 
   const rawRisk = aiRawResult?.risk_level || aiRawResult?.audit_integrity?.risk_level;
   let normalizedRisk = 'low';
@@ -646,18 +651,18 @@ async function evaluateRubricAuditOnlyWithGemini({ assignmentInfo, sourceCode, g
   const ai = await getGeminiClient(auditKey);
 
   const DEFAULT_CONFIGS = [
-    { criterion_key: 'PROBLEM_ABSTRACTION', criterion_name: 'Problem Abstraction & Solution Design', weight_percent: 20, is_enabled: true },
-    { criterion_key: 'IMPLEMENTATION_QUALITY', criterion_name: 'Implementation & Code Quality', weight_percent: 30, is_enabled: true },
-    { criterion_key: 'CRITICAL_EVALUATION', criterion_name: 'Critical Evaluation & Verification', weight_percent: 25, is_enabled: true },
-    { criterion_key: 'AI_INTERACTION', criterion_name: 'AI Interaction & Prompt Engineering', weight_percent: 15, is_enabled: true },
-    { criterion_key: 'METACOGNITIVE_REFLECTION', criterion_name: 'Metacognitive Reflection & Transparency', weight_percent: 10, is_enabled: true },
+    { criterion_key: 'DECOMPOSITION', criterion_name: 'Decomposition', weight_percent: 20, is_enabled: true },
+    { criterion_key: 'PATTERN_RECOGNITION', criterion_name: 'Pattern Recognition', weight_percent: 20, is_enabled: true },
+    { criterion_key: 'ABSTRACTION', criterion_name: 'Abstraction', weight_percent: 25, is_enabled: true },
+    { criterion_key: 'ALGORITHMIC_THINKING', criterion_name: 'Algorithmic Thinking', weight_percent: 25, is_enabled: true },
+    { criterion_key: 'REFLECTION', criterion_name: 'Reflection', weight_percent: 10, is_enabled: true },
   ];
 
   let rawConfigs = (Array.isArray(activeRubrics) && activeRubrics.length > 0)
     ? activeRubrics
     : ((Array.isArray(rubricConfigs) && rubricConfigs.length > 0) ? rubricConfigs : DEFAULT_CONFIGS);
 
-  // Nếu bài tập KHÔNG yêu cầu khai báo AI hoặc sinh viên cam kết Zero-AI: Tự động loại bỏ tiêu chí AI và quy đổi lại tỷ lệ tiêu chí chuyên môn về đúng tổng 10.0
+  // Khi bài tập không yêu cầu AI hoặc sinh viên cam kết Zero-AI: giữ nguyên toàn bộ tiêu chí và chuẩn hóa trọng số về 10.0đ
   if (!aiDeclarationRequired || noAiUsed) {
     rawConfigs = filterAndRescaleRubricsForNonAi(rawConfigs);
   }
@@ -1653,11 +1658,11 @@ Hãy dựa vào tỷ lệ nộp bài để xác định đúng mode ("PROGRESS_R
  */
 function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '', aiAuditSummary = '', rubricConfigs = null, activeRubrics = null, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null } = {}) {
   const DEFAULT_CONFIGS = [
-    { criterion_key: 'PROBLEM_ABSTRACTION', criterion_name: 'Problem Abstraction & Solution Design', weight_percent: 20, is_enabled: true },
-    { criterion_key: 'IMPLEMENTATION_QUALITY', criterion_name: 'Implementation & Code Quality', weight_percent: 30, is_enabled: true },
-    { criterion_key: 'CRITICAL_EVALUATION', criterion_name: 'Critical Evaluation & Verification', weight_percent: 25, is_enabled: true },
-    { criterion_key: 'AI_INTERACTION', criterion_name: 'AI Interaction & Prompt Engineering', weight_percent: 15, is_enabled: true },
-    { criterion_key: 'METACOGNITIVE_REFLECTION', criterion_name: 'Metacognitive Reflection & Transparency', weight_percent: 10, is_enabled: true },
+    { criterion_key: 'DECOMPOSITION', criterion_name: 'Decomposition', weight_percent: 20, is_enabled: true },
+    { criterion_key: 'PATTERN_RECOGNITION', criterion_name: 'Pattern Recognition', weight_percent: 20, is_enabled: true },
+    { criterion_key: 'ABSTRACTION', criterion_name: 'Abstraction', weight_percent: 25, is_enabled: true },
+    { criterion_key: 'ALGORITHMIC_THINKING', criterion_name: 'Algorithmic Thinking', weight_percent: 25, is_enabled: true },
+    { criterion_key: 'REFLECTION', criterion_name: 'Reflection', weight_percent: 10, is_enabled: true },
   ];
 
   let rawConfigs = (Array.isArray(activeRubrics) && activeRubrics.length > 0)

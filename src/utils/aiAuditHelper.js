@@ -253,6 +253,29 @@ function normalizeDeclarationsMap(decs) {
   result.pattern = result.pattern_recognition;
   result.algorithmic = result.algorithmic_thinking;
 
+  // Giữ lại các tiêu chí tùy biến (custom rubrics) mà giảng viên thêm mới
+  if (!Array.isArray(decs)) {
+    const standardHandled = new Set([
+      'decomposition', 'Decomposition',
+      'pattern_recognition', 'patternRecognition', 'pattern', 'Pattern Recognition',
+      'abstraction', 'Abstraction',
+      'algorithmic_thinking', 'algorithmicThinking', 'algorithmic', 'Algorithmic Thinking',
+      'reflection', 'aiReflection', 'ai_reflection', 'AI Reflection',
+    ]);
+    Object.entries(decs).forEach(([k, val]) => {
+      if (!standardHandled.has(k) && val && typeof val === 'object') {
+        result[k] = normalizeDeclarationItem(val);
+      }
+    });
+  } else {
+    decs.forEach((item) => {
+      const rawKey = item?.criterion_key || item?.rubricKey || item?.key;
+      if (rawKey && !result[rawKey]) {
+        result[rawKey] = normalizeDeclarationItem(item);
+      }
+    });
+  }
+
   return result;
 }
 
@@ -446,24 +469,69 @@ function isCriterionDeclaredAiUsage(item, noAiUsed = false) {
   return !isNoAiTool || !isNoDecision || prompt.length > 0 || response.length > 0 || reflection.length > 0;
 }
 
+const CRITERION_ALIAS_LOOKUP = {
+  DECOMPOSITION: ['decomposition', 'DECOMPOSITION', 'PROBLEM_ABSTRACTION'],
+  PROBLEM_ABSTRACTION: ['decomposition', 'DECOMPOSITION', 'PROBLEM_ABSTRACTION'],
+  PATTERN_RECOGNITION: ['pattern_recognition', 'pattern', 'PATTERN_RECOGNITION', 'IMPLEMENTATION_QUALITY'],
+  IMPLEMENTATION_QUALITY: ['pattern_recognition', 'pattern', 'PATTERN_RECOGNITION', 'IMPLEMENTATION_QUALITY'],
+  ABSTRACTION: ['abstraction', 'ABSTRACTION', 'CRITICAL_EVALUATION'],
+  CRITICAL_EVALUATION: ['abstraction', 'ABSTRACTION', 'CRITICAL_EVALUATION'],
+  ALGORITHMIC_THINKING: ['algorithmic_thinking', 'algorithmic', 'ALGORITHMIC_THINKING', 'AI_INTERACTION'],
+  AI_INTERACTION: ['algorithmic_thinking', 'algorithmic', 'ALGORITHMIC_THINKING', 'AI_INTERACTION'],
+  REFLECTION: ['reflection', 'REFLECTION', 'METACOGNITIVE_REFLECTION'],
+  METACOGNITIVE_REFLECTION: ['reflection', 'REFLECTION', 'METACOGNITIVE_REFLECTION'],
+};
+
+function findDeclarationForCriterion(decs, crit) {
+  if (!decs || typeof decs !== 'object') return {};
+  const candidates = [
+    crit.criterion_key,
+    crit.key,
+    crit.altKey,
+    crit.criterion_key ? String(crit.criterion_key).toLowerCase() : null,
+    crit.criterion_key ? String(crit.criterion_key).toUpperCase() : null,
+    ...(CRITERION_ALIAS_LOOKUP[String(crit.criterion_key || crit.key || '').toUpperCase()] || []),
+  ].filter(Boolean);
+
+  for (const cand of candidates) {
+    if (decs[cand] && typeof decs[cand] === 'object') {
+      return decs[cand];
+    }
+  }
+  return {};
+}
+
 /**
- * Chuẩn hóa 5 tiêu chí Rubric của các Scope trước khi gửi sang Gemini AI Grading / Audit.
+ * Chuẩn hóa các tiêu chí Rubric của các Scope trước khi gửi sang Gemini AI Grading / Audit.
+ * Hỗ trợ đồng bộ 1-1 theo `rubricConfigs` của bài tập (bao gồm cả tiêu chí custom giảng viên thêm mới).
  * - Tiêu chí có dùng AI -> status: "DECLARED_AI_USAGE" kèm aiToolUsed, decision, prompt, responseSummary, selfReflection.
  * - Tiêu chí để trống / Not Declared / noAiUsed -> status: "SELF_WRITTEN_NO_AI" kèm ghi chú tự thực hiện.
  * - Chỉ tính điểm trung bình hoàn thiện AI Audit trên số lượng tiêu chí DECLARED_AI_USAGE (tránh chia 0 khi = 0).
  */
-function buildNormalizedRubricAuditForGrading({ scopes = [], noAiUsed = false } = {}) {
+function buildNormalizedRubricAuditForGrading({ scopes = [], noAiUsed = false, rubricConfigs = null } = {}) {
   const effectiveScopes = Array.isArray(scopes) && scopes.length > 0
     ? scopes
     : [createEmptyScope(0, 'Khai báo tổng quan')];
+
+  const activeCriteriaDefs =
+    Array.isArray(rubricConfigs) && rubricConfigs.length > 0
+      ? rubricConfigs
+          .filter((c) => c.is_enabled !== false)
+          .map((c) => ({
+            key: c.criterion_key || c.code || String(c.criterion_name || c.name || '').toUpperCase(),
+            criterion_key: c.criterion_key || c.code,
+            name: c.criterion_name || c.name || c.criterion_key,
+            weight_percent: Number(c.weight_percent ?? c.weight ?? 0),
+          }))
+      : GRADING_CRITERIA_DEFS;
 
   const normalizedScopes = effectiveScopes.map((scope, sIdx) => {
     const scopeTitle = scope.scope_title || scope.title || `Scope ${sIdx + 1}`;
     const scopeDescription = scope.scope_description || scope.description || 'Chưa cung cấp mô tả kỹ thuật chi tiết.';
     const decs = scope.declarations || {};
 
-    const criteria = GRADING_CRITERIA_DEFS.map((crit) => {
-      const raw = decs[crit.key] || (crit.altKey ? decs[crit.altKey] : null) || {};
+    const criteria = activeCriteriaDefs.map((crit) => {
+      const raw = findDeclarationForCriterion(decs, crit);
       if (isCriterionDeclaredAiUsage(raw, noAiUsed)) {
         const aiToolUsed = String(raw.tool || raw.aiTool || raw.ai_tool || '').trim();
         const rawDecision = String(raw.decision || raw.yourDecision || '').trim();
