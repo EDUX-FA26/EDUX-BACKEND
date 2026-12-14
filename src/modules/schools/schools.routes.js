@@ -13,6 +13,7 @@ const {
     authorizeSchoolRoles,
 } = require("../../middlewares/authorizeSchoolRoles");
 const platformService = require("../platform/platform.service");
+const campusService = require("../platform/campus.service");
 const payosService = require("../payments/payos.service");
 const { getSchoolSubscriptionUsage } = require("./schoolSubscription.helper");
 /**
@@ -86,7 +87,7 @@ function createSchoolsRouter({ authenticate }) {
             s.status = 'active'
             OR (
               sm.role = 'school_admin'
-              AND s.status IN ('new', 'pending_setup')
+              AND s.status IN ('new', 'pending_setup', 'suspended')
             )
           )
 
@@ -162,6 +163,21 @@ function createSchoolsRouter({ authenticate }) {
         authorizeSchoolRoles("school_admin"),
     ];
 
+    router.get("/support", ...schoolAdminOnly, async (req, res, next) => {
+        try {
+            const data = await campusService.listSupport(req.tenant.schoolId, { actorRole: "school_admin" });
+            return res.json({ success: true, data });
+        } catch (error) { return next(error); }
+    });
+    router.post("/support", ...schoolAdminOnly, async (req, res, next) => {
+        try {
+            const data = await campusService.createSupport(req.tenant.schoolId, req.body, {
+                actorId: req.tenant.userId, actorRole: "school_admin", ipAddress: req.ip,
+            });
+            return res.status(201).json({ success: true, data });
+        } catch (error) { return next(error); }
+    });
+
     router.get("/settings", ...schoolAdminOnly, async (req, res, next) => {
         try {
             const [{ rows }, usage] = await Promise.all([
@@ -190,8 +206,13 @@ function createSchoolsRouter({ authenticate }) {
         try {
             const input = req.body || {};
             const name = typeof input.name === "string" ? input.name.trim() : "";
-            if (completingSetup && !name) {
+            if (completingSetup && !name && !req.tenant.approvedCampus) {
                 return res.status(400).json({ success: false, message: "School name is required" });
+            }
+            if (completingSetup && req.tenant.requiresActivation &&
+                (typeof input.address !== "string" || !input.address.trim() ||
+                 typeof input.contact_email !== "string" || !input.contact_email.trim())) {
+                return res.status(400).json({ success: false, message: "Campus address and contact email are required" });
             }
             if (input.contact_email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.contact_email)) {
                 return res.status(400).json({ success: false, message: "Contact email is invalid" });
@@ -201,11 +222,21 @@ function createSchoolsRouter({ authenticate }) {
             }
 
             const result = await withTransaction(async (client) => {
-                if (name) {
+                let firstSetup = false;
+                if (completingSetup) {
+                    const school = await campusService.lockCampus(client, req.tenant.schoolId, { actorRole: "school_admin" });
+                    firstSetup = !school.setup_completed;
+                }
+                if (name || completingSetup) {
                     await client.query(
                         `UPDATE public.schools
-                         SET name = $2, setup_completed = CASE WHEN $3 THEN TRUE ELSE setup_completed END,
+                         SET name = CASE WHEN fpt_approved_at IS NULL THEN COALESCE(NULLIF($2, ''), name) ELSE name END,
+                             setup_completed = CASE WHEN $3 THEN TRUE ELSE setup_completed END,
                              setup_completed_at = CASE WHEN $3 THEN COALESCE(setup_completed_at, NOW()) ELSE setup_completed_at END,
+                             status = CASE WHEN $3 AND requires_service_activation AND status = 'pending_setup'
+                               AND EXISTS (SELECT 1 FROM public.school_subscriptions sub WHERE sub.school_id = schools.id
+                                 AND sub.status = 'active' AND sub.start_date <= now() AND sub.end_date > now()
+                                 AND sub.terms_acceptance_id IS NOT NULL) THEN 'active' ELSE status END,
                              updated_at = NOW()
                          WHERE id = $1 AND deleted_at IS NULL`,
                         [req.tenant.schoolId, name, completingSetup]
@@ -238,6 +269,11 @@ function createSchoolsRouter({ authenticate }) {
                     [req.tenant.schoolId, settings.display_name, settings.logo_url, settings.address,
                         settings.contact_email, settings.contact_phone, settings.description, settings.website]
                 );
+                if (firstSetup) {
+                    await campusService.audit(client, {
+                        actorId: req.tenant.userId, actorRole: "school_admin", ipAddress: req.ip,
+                    }, "CAMPUS_PROFILE_COMPLETED", "school", req.tenant.schoolId);
+                }
                 const [{ rows }, usage] = await Promise.all([
                     client.query(
                         `SELECT s.id, s.code, s.name, s.status, s.setup_completed, s.created_at,
@@ -270,12 +306,14 @@ function createSchoolsRouter({ authenticate }) {
 
     router.get("/billing/plans", ...schoolAdminOnly, async (req, res, next) => {
         try {
-            const [plansRes, usage, historyRes] = await Promise.all([
+            const [plansRes, usage, historyRes, campus] = await Promise.all([
                 pool.query(
-                    `SELECT id, name, description, price_monthly, price_yearly, student_limit, features
-                     FROM public.subscription_plans
-                     WHERE is_active = TRUE
-                     ORDER BY price_monthly ASC, student_limit ASC`
+                    `SELECT p.id, p.name, p.description, p.price_monthly, p.price_yearly, p.student_limit, p.features,
+                            terms.id AS terms_id, terms.version AS terms_version, terms.content AS terms_content
+                     FROM public.subscription_plans p
+                     LEFT JOIN LATERAL (SELECT id, version, content FROM public.plan_terms
+                       WHERE plan_id = p.id ORDER BY version DESC LIMIT 1) terms ON TRUE
+                     WHERE p.is_active ORDER BY p.price_monthly ASC, p.student_limit ASC`
                 ),
                 getSchoolSubscriptionUsage(pool, req.tenant.schoolId),
                 pool.query(
@@ -288,12 +326,28 @@ function createSchoolsRouter({ authenticate }) {
                      LIMIT 10`,
                     [req.tenant.schoolId]
                 ),
+                pool.query(
+                    `SELECT s.proposed_plan_id, s.requires_service_activation, s.status, s.setup_completed,
+                            (to_jsonb(s)->>'projected_student_count')::int AS projected_student_count,
+                            u.email AS manager_email, profile.full_name AS manager_name
+                     FROM public.schools s
+                     LEFT JOIN public.school_manager_assignments sma ON sma.school_id = s.id AND sma.ended_at IS NULL
+                     LEFT JOIN public.platform_admins pa ON pa.user_id = sma.manager_user_id AND pa.is_active AND pa.role = 'manager'
+                     LEFT JOIN public.users u ON u.id = pa.user_id AND u.is_active
+                     LEFT JOIN public.user_profiles profile ON profile.user_id = u.id
+                     WHERE s.id = $1`, [req.tenant.schoolId]
+                ),
             ]);
+            const campusInfo = campus.rows[0];
+            const firstActivation = campusInfo?.requires_service_activation && !usage.subscription_id;
 
             return res.json({
                 success: true,
                 data: {
-                    plans: plansRes.rows,
+                    plans: firstActivation && !campusInfo.projected_student_count
+                        ? plansRes.rows.filter((plan) => plan.id === campusInfo.proposed_plan_id)
+                        : plansRes.rows,
+                    campus: campusInfo,
                     usage,
                     transactions: historyRes.rows,
                 },
@@ -309,7 +363,11 @@ function createSchoolsRouter({ authenticate }) {
                 schoolId: req.tenant.schoolId,
                 userId: req.tenant.userId,
                 planId: req.body?.plan_id,
-                billingCycle: req.body?.billing_cycle || "monthly",
+                billingCycle: req.body?.billing_cycle,
+                termsId: req.body?.terms_id,
+                accepted: req.body?.accepted,
+                reviewedPrice: req.body?.reviewed_price,
+                reviewedStudentLimit: req.body?.reviewed_student_limit,
             });
             return res.status(201).json({ success: true, data: result });
         } catch (error) {
@@ -331,11 +389,13 @@ function createSchoolsRouter({ authenticate }) {
                 return res.status(404).json({ success: false, message: "Không tìm thấy giao dịch của trường" });
             }
 
-            let payosInfo = null;
-            try {
-                payosInfo = await payosService.checkPaymentStatus(orderCode);
-            } catch {
-                // Non-blocking fallback to DB status if PayOS query errors temporarily
+            let providerStatus = ownRows[0].status === "success" ? "PAID" : null;
+            if (!providerStatus) {
+                try {
+                    providerStatus = (await payosService.checkPaymentStatus(orderCode))?.status || null;
+                } catch {
+                    // Preserve the recorded status when PayOS is temporarily unavailable.
+                }
             }
 
             const [refreshedTx, usage] = await Promise.all([
@@ -352,7 +412,7 @@ function createSchoolsRouter({ authenticate }) {
                 success: true,
                 data: {
                     transaction: refreshedTx.rows[0],
-                    payos_status: payosInfo?.status || null,
+                    payos_status: providerStatus,
                     usage,
                 },
             });

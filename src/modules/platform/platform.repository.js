@@ -1,6 +1,8 @@
 "use strict";
+const { randomUUID } = require("crypto");
+const { addManagerScope, audit, failure } = require("./campus.service");
 
-const { pool } = require("../../config/db.config");
+const { pool, withTransaction } = require("../../config/db.config");
 
 const PlatformRepository = {
   // =========================================================================
@@ -331,33 +333,39 @@ const PlatformRepository = {
   },
 
   async deletePlan(id) {
-    const { rows: used } = await pool.query(
-      `SELECT 1 FROM public.school_subscriptions WHERE plan_id = $1 LIMIT 1`,
-      [id]
-    );
-    if (used[0]) {
-      const { rows } = await pool.query(
-        `UPDATE public.subscription_plans SET is_active = FALSE, updated_at = NOW() WHERE id = $1 RETURNING *`,
-        [id]
+    return withTransaction(async (client) => {
+      await client.query("SELECT id FROM public.subscription_plans WHERE id = $1 FOR UPDATE", [id]);
+      const { rows: [usage] } = await client.query(
+        `SELECT EXISTS (SELECT 1 FROM public.school_subscriptions WHERE plan_id = $1)
+             OR EXISTS (SELECT 1 FROM public.plan_terms WHERE plan_id = $1)
+             OR EXISTS (SELECT 1 FROM public.payment_transactions WHERE plan_id = $1)
+             OR EXISTS (SELECT 1 FROM public.schools WHERE proposed_plan_id = $1)
+             OR EXISTS (SELECT 1 FROM public.school_registrations WHERE plan_id = $1) AS in_use`, [id]
       );
-      return { action: "deactivated", plan: rows[0] };
-    }
-    const { rows } = await pool.query(
-      `DELETE FROM public.subscription_plans WHERE id = $1 RETURNING *`,
-      [id]
-    );
-    return { action: "deleted", plan: rows[0] };
+      if (usage.in_use) {
+        const { rows } = await client.query(
+          "UPDATE public.subscription_plans SET is_active = FALSE, updated_at = now() WHERE id = $1 RETURNING *",
+          [id]
+        );
+        return { action: "deactivated", plan: rows[0] };
+      }
+      const { rows } = await client.query(
+        "DELETE FROM public.subscription_plans WHERE id = $1 RETURNING *", [id]
+      );
+      return { action: "deleted", plan: rows[0] };
+    });
   },
 
   // =========================================================================
   // SCHOOLS / TENANTS MANAGEMENT
   // =========================================================================
 
-  async listSchools({ page = 1, limit = 20, status, search, includeDeleted = false } = {}) {
+  async listSchools({ page = 1, limit = 20, status, search, includeDeleted = false, managerId } = {}) {
     const offset = (Math.max(1, page) - 1) * limit;
     const whereConditions = [];
     const params = [];
 
+    addManagerScope(whereConditions, params, "s.id", managerId);
     if (!includeDeleted && status !== "deleted") {
       whereConditions.push("s.deleted_at IS NULL");
     }
@@ -393,6 +401,46 @@ const PlatformRepository = {
         s.code,
         s.slug,
         s.status,
+        s.fpt_approved_at,
+        s.requires_service_activation,
+        s.campus_initialized_at,
+        s.onboarding_admin_email,
+        s.deployment_representative_email,
+        s.deployment_verified_at,
+        CASE
+          WHEN s.deployment_verified_at IS NOT NULL THEN 'confirmed'
+          WHEN s.deployment_representative_email IS NULL THEN 'not_required'
+          ELSE COALESCE((
+            SELECT CASE WHEN v.revoked_at IS NOT NULL THEN 'revoked'
+              WHEN v.expires_at <= now() THEN 'expired' ELSE 'pending' END
+            FROM public.campus_verifications v WHERE v.school_id = s.id
+            ORDER BY v.created_at DESC, v.id DESC LIMIT 1
+          ), 'not_sent')
+        END AS deployment_verification_status,
+        (to_jsonb(s)->>'projected_student_count')::int AS projected_student_count,
+        s.proposed_plan_id,
+        (SELECT name FROM public.subscription_plans WHERE id = s.proposed_plan_id) AS proposed_plan_name,
+        ss.address,
+        ss.contact_email,
+        ss.contact_phone,
+        (SELECT sma.manager_user_id FROM public.school_manager_assignments sma
+         WHERE sma.school_id = s.id AND sma.ended_at IS NULL) AS manager_user_id,
+        (SELECT mu.email FROM public.school_manager_assignments sma
+         JOIN public.users mu ON mu.id = sma.manager_user_id
+         WHERE sma.school_id = s.id AND sma.ended_at IS NULL) AS manager_email,
+        (SELECT pa.is_active AND mu.is_active FROM public.school_manager_assignments sma
+         JOIN public.platform_admins pa ON pa.user_id = sma.manager_user_id
+         JOIN public.users mu ON mu.id = sma.manager_user_id
+         WHERE sma.school_id = s.id AND sma.ended_at IS NULL) AS manager_active,
+        (SELECT CASE WHEN si.status = 'pending' AND si.expires_at <= now() THEN 'expired' ELSE si.status END
+         FROM public.school_invitations si
+         WHERE si.school_id = s.id ORDER BY si.created_at DESC, si.id DESC LIMIT 1) AS invitation_status,
+        latest_payment.status AS latest_payment_status,
+        latest_payment.amount AS latest_payment_amount,
+        latest_payment.paid_at AS latest_payment_paid_at,
+        (SELECT terms.version FROM public.service_terms_acceptances acceptance
+         JOIN public.plan_terms terms ON terms.id = acceptance.terms_id
+         WHERE acceptance.school_id = s.id ORDER BY acceptance.accepted_at DESC, acceptance.id DESC LIMIT 1) AS accepted_terms_version,
         s.provisioning_source,
         s.setup_completed,
         s.setup_completed_at,
@@ -406,25 +454,32 @@ const PlatformRepository = {
         ss.display_name,
         ss.logo_url,
         sub.plan_id AS current_plan_id,
-        sub.status AS subscription_status,
+        CASE WHEN sub.status = 'active' AND sub.end_date <= now() THEN 'expired'
+             ELSE sub.status END AS subscription_status,
         sub.end_date AS subscription_end_date,
         p.name AS plan_name,
-        p.student_limit,
-        COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.status = 'active')::int AS total_members,
-        COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.role = 'school_admin' AND sm.status = 'active')::int AS admin_count,
-        COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.role = 'lecturer' AND sm.status = 'active')::int AS lecturer_count,
-        COUNT(DISTINCT sm.user_id) FILTER (WHERE sm.role = 'student' AND sm.status = 'active')::int AS student_count
+        CASE WHEN sub.terms_acceptance_id IS NOT NULL THEN sub.student_limit_snapshot
+             ELSE COALESCE(sub.student_limit_snapshot, p.student_limit) END AS student_limit,
+        COUNT(DISTINCT member.id)::int AS total_members,
+        COUNT(DISTINCT member.id) FILTER (WHERE sm.role = 'school_admin')::int AS admin_count,
+        COUNT(DISTINCT member.id) FILTER (WHERE sm.role = 'lecturer')::int AS lecturer_count,
+        COUNT(DISTINCT member.id) FILTER (WHERE sm.role = 'student')::int AS student_count
       FROM public.schools s
       LEFT JOIN public.school_settings ss ON ss.school_id = s.id
       LEFT JOIN LATERAL (
-        SELECT id, plan_id, status, end_date
+        SELECT id, plan_id, status, end_date, terms_acceptance_id, student_limit_snapshot
         FROM public.school_subscriptions
         WHERE school_id = s.id
-        ORDER BY created_at DESC
+        ORDER BY (status = 'active') DESC, created_at DESC
         LIMIT 1
       ) sub ON TRUE
       LEFT JOIN public.subscription_plans p ON p.id = sub.plan_id
-      LEFT JOIN public.school_memberships sm ON sm.school_id = s.id
+      LEFT JOIN LATERAL (
+        SELECT status, amount, paid_at FROM public.payment_transactions
+        WHERE school_id = s.id ORDER BY created_at DESC, id DESC LIMIT 1
+      ) latest_payment ON TRUE
+      LEFT JOIN public.school_memberships sm ON sm.school_id = s.id AND sm.status = 'active'
+      LEFT JOIN public.users member ON member.id = sm.user_id AND member.is_active
       ${whereClause}
       GROUP BY
         s.id,
@@ -433,9 +488,17 @@ const PlatformRepository = {
         sub.plan_id,
         sub.status,
         sub.end_date,
+        sub.terms_acceptance_id,
+        sub.student_limit_snapshot,
         p.name,
-        p.student_limit
-      ORDER BY s.created_at DESC
+        p.student_limit,
+        ss.address,
+        ss.contact_email,
+        ss.contact_phone,
+        latest_payment.status,
+        latest_payment.amount,
+        latest_payment.paid_at
+      ORDER BY s.created_at DESC, s.id DESC
       LIMIT $${params.length - 1} OFFSET $${params.length}
       `,
       params
@@ -452,118 +515,13 @@ const PlatformRepository = {
     };
   },
 
-  async getSchoolById(schoolId) {
-    const { rows } = await pool.query(
-      `
-      SELECT
-        s.*,
-        ss.display_name,
-        ss.logo_url,
-        ss.primary_color,
-        ss.timezone,
-        ss.locale,
-        ss.feature_flags,
-        sub.id AS current_subscription_id,
-        sub.plan_id AS current_plan_id,
-        sub.status AS subscription_status,
-        sub.start_date AS subscription_start_date,
-        sub.end_date AS subscription_end_date,
-        sub.billing_cycle,
-        p.name AS plan_name,
-        p.student_limit,
-        p.storage_limit_gb
-      FROM public.schools s
-      LEFT JOIN public.school_settings ss ON ss.school_id = s.id
-      LEFT JOIN LATERAL (
-        SELECT *
-        FROM public.school_subscriptions
-        WHERE school_id = s.id
-        ORDER BY created_at DESC
-        LIMIT 1
-      ) sub ON TRUE
-      LEFT JOIN public.subscription_plans p ON p.id = sub.plan_id
-      WHERE s.id = $1
-      LIMIT 1
-      `,
-      [schoolId]
-    );
-
-    if (!rows[0]) return null;
-
-    // Get school admins
-    const { rows: admins } = await pool.query(
-      `
-      SELECT
-        u.id,
-        u.email,
-        u.username,
-        u.last_login_at,
-        up.full_name,
-        up.avatar_url,
-        sm.created_at AS assigned_at
-      FROM public.school_memberships sm
-      INNER JOIN public.users u ON u.id = sm.user_id
-      LEFT JOIN public.user_profiles up ON up.user_id = u.id
-      WHERE sm.school_id = $1 AND sm.role = 'school_admin' AND sm.status = 'active'
-      `,
-      [schoolId]
-    );
-
-    return {
-      ...rows[0],
-      admins,
-    };
-  },
-
-  async createSchool() {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-
-      // Locking nextval in this transaction makes the generated tenant code
-      // collision-safe even when managers create schools concurrently.
-      const { rows: sequenceRows } = await client.query(
-        "SELECT nextval('public.school_code_sequence') AS value"
-      );
-      const code = `SCH-${String(sequenceRows[0].value).padStart(4, "0")}`;
-
-      // A tenant has no profile until its invited school_admin completes setup.
-      const { rows } = await client.query(
-        `
-        INSERT INTO public.schools (name, code, slug, status, setup_completed, provisioning_source)
-        VALUES (NULL, $1, $2, 'pending_setup', FALSE, 'manager_created')
-        RETURNING *
-        `,
-        [code, code.toLowerCase()]
-      );
-      const school = rows[0];
-
-      // Insert default school_settings
-      await client.query(
-        `
-        INSERT INTO public.school_settings (school_id, display_name)
-        VALUES ($1, $2)
-        ON CONFLICT (school_id) DO NOTHING
-        `,
-        [school.id, null]
-      );
-
-      await client.query("COMMIT");
-      return school;
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-  },
 
   async lockSchool(schoolId, reason) {
     const { rows } = await pool.query(
       `
       UPDATE public.schools
       SET status = 'locked', locked_at = NOW(), lock_reason = $2, updated_at = NOW()
-      WHERE id = $1 AND deleted_at IS NULL
+      WHERE id = $1 AND deleted_at IS NULL AND status NOT IN ('locked', 'suspended', 'archived')
       RETURNING *
       `,
       [schoolId, reason || "Khóa bởi quản trị viên"]
@@ -575,8 +533,10 @@ const PlatformRepository = {
     const { rows } = await pool.query(
       `
       UPDATE public.schools
-      SET status = 'active', locked_at = NULL, lock_reason = NULL, updated_at = NOW()
-      WHERE id = $1 AND deleted_at IS NULL
+      SET status = CASE WHEN requires_service_activation AND NOT setup_completed
+        THEN 'pending_setup' ELSE 'active' END,
+          locked_at = NULL, lock_reason = NULL, updated_at = NOW()
+      WHERE id = $1 AND deleted_at IS NULL AND status = 'locked'
       RETURNING *
       `,
       [schoolId]
@@ -589,7 +549,7 @@ const PlatformRepository = {
       `
       UPDATE public.schools
       SET status = 'suspended', suspended_at = NOW(), suspension_reason = $2, updated_at = NOW()
-      WHERE id = $1 AND deleted_at IS NULL
+      WHERE id = $1 AND deleted_at IS NULL AND status NOT IN ('locked', 'suspended', 'archived')
       RETURNING *
       `,
       [schoolId, reason || "Hết hạn hợp đồng hoặc tạm dừng"]
@@ -601,8 +561,10 @@ const PlatformRepository = {
     const { rows } = await pool.query(
       `
       UPDATE public.schools
-      SET status = 'active', suspended_at = NULL, suspension_reason = NULL, updated_at = NOW()
-      WHERE id = $1 AND deleted_at IS NULL
+      SET status = CASE WHEN requires_service_activation AND NOT setup_completed
+        THEN 'pending_setup' ELSE 'active' END,
+          suspended_at = NULL, suspension_reason = NULL, updated_at = NOW()
+      WHERE id = $1 AND deleted_at IS NULL AND status = 'suspended'
       RETURNING *
       `,
       [schoolId]
@@ -627,19 +589,6 @@ const PlatformRepository = {
   // HANDOVER & INVITATIONS
   // =========================================================================
 
-  async createInvitation({ schoolId, recipientEmail, tokenHash, invitedBy, expiresAt }) {
-    const { rows } = await pool.query(
-      `
-      INSERT INTO public.school_invitations (
-        school_id, recipient_email, token_hash, status, invited_by, expires_at
-      )
-      VALUES ($1, $2, $3, 'pending', $4, $5)
-      RETURNING *
-      `,
-      [schoolId, recipientEmail.toLowerCase().trim(), tokenHash, invitedBy, expiresAt]
-    );
-    return rows[0];
-  },
 
   async findInvitationByToken(tokenHash) {
     const { rows } = await pool.query(
@@ -648,10 +597,12 @@ const PlatformRepository = {
         si.*,
         s.name AS school_name,
         s.code AS school_code,
-        s.status AS school_status
+        s.status AS school_status,
+        EXISTS (SELECT 1 FROM public.users u WHERE lower(u.email) = lower(si.recipient_email)) AS account_exists
       FROM public.school_invitations si
       INNER JOIN public.schools s ON s.id = si.school_id
-      WHERE si.token_hash = $1
+      WHERE si.token_hash = $1 AND s.deleted_at IS NULL AND s.status IN ('active', 'pending_setup', 'new')
+        AND (s.deployment_representative_email IS NULL OR (s.deployment_verified_at IS NOT NULL AND lower(si.recipient_email) = s.deployment_representative_email))
       LIMIT 1
       `,
       [tokenHash]
@@ -659,11 +610,20 @@ const PlatformRepository = {
     return rows[0] || null;
   },
 
-  async acceptInvitation({ tokenHash, userId }) {
+  async acceptInvitation({ tokenHash, userId, fullName, passwordHash }) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
 
+      const { rows: campuses } = await client.query(
+        `SELECT s.id, s.name, s.code FROM public.schools s
+         JOIN public.school_invitations i ON i.school_id = s.id
+         WHERE i.token_hash = $1 AND s.deleted_at IS NULL
+           AND s.status IN ('active', 'pending_setup', 'new')
+           AND (s.deployment_representative_email IS NULL OR (s.deployment_verified_at IS NOT NULL AND lower(i.recipient_email) = s.deployment_representative_email))
+         FOR UPDATE OF s`, [tokenHash]
+      );
+      if (!campuses.length) throw failure(400, "INVITATION_INVALID_OR_EXPIRED");
       const { rows: invitationRows } = await client.query(
         `
         SELECT id, school_id, recipient_email, status, expires_at
@@ -680,14 +640,27 @@ const PlatformRepository = {
         throw error;
       }
 
-      const { rows: userRows } = await client.query(
-        `SELECT email FROM public.users WHERE id = $1 AND is_active = TRUE LIMIT 1`,
-        [userId]
-      );
-      if (!userRows[0] || userRows[0].email.toLowerCase() !== invitation.recipient_email.toLowerCase()) {
-        const error = new Error("INVITATION_RECIPIENT_MISMATCH");
-        error.status = 403;
-        throw error;
+      const email = invitation.recipient_email.toLowerCase();
+      if (userId) {
+        const { rowCount } = await client.query(
+          `SELECT 1 FROM public.users u WHERE u.id = $1 AND u.is_active AND lower(u.email) = $2
+           AND NOT EXISTS (SELECT 1 FROM public.platform_admins pa WHERE pa.user_id = u.id)`, [userId, email]
+        );
+        if (!rowCount) throw failure(403, "INVITATION_RECIPIENT_MISMATCH");
+      } else {
+        const { rows } = await client.query(
+          `INSERT INTO public.users (email, username, password_hash, role, is_active)
+           SELECT $1::varchar, $2::varchar, $3::varchar, 'admin', TRUE
+           WHERE NOT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = $1::varchar)
+           ON CONFLICT DO NOTHING RETURNING id`,
+          [email, `admin-${randomUUID().replaceAll("-", "").slice(0, 16)}`, passwordHash]
+        );
+        if (!rows.length) throw failure(409, "INVITATION_ACCOUNT_LOGIN_REQUIRED");
+        userId = rows[0].id;
+        await client.query(
+          "INSERT INTO public.user_profiles (user_id, full_name) VALUES ($1, $2)",
+          [userId, fullName.trim()]
+        );
       }
 
       // 1. Mark invitation accepted
@@ -711,8 +684,10 @@ const PlatformRepository = {
         [invitation.school_id, userId]
       );
 
+      await audit(client, { actorId: userId, actorRole: "school_admin" }, "INVITATION_ACCEPTED", "school",
+        invitation.school_id, { invitationId: invitation.id });
       await client.query("COMMIT");
-      return invitation;
+      return { ...invitation, user_id: userId, school_name: campuses[0].name, school_code: campuses[0].code };
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -721,34 +696,21 @@ const PlatformRepository = {
     }
   },
 
-  async listInvitationsBySchool(schoolId) {
-    const { rows } = await pool.query(
-      `
-      SELECT
-        si.*,
-        u.email AS invited_by_email
-      FROM public.school_invitations si
-      LEFT JOIN public.users u ON u.id = si.invited_by
-      WHERE si.school_id = $1
-      ORDER BY si.created_at DESC
-      `,
-      [schoolId]
-    );
-    return rows;
-  },
 
   // =========================================================================
   // CONTRACTS & SUBSCRIPTIONS
   // =========================================================================
 
-  async listContracts({ page = 1, limit = 20, status, schoolId, search } = {}) {
+  async listContracts({ page = 1, limit = 20, status, schoolId, search, managerId } = {}) {
     const offset = (Math.max(1, page) - 1) * limit;
     const whereConditions = [];
     const params = [];
+    const effectiveStatus = "CASE WHEN ss.status = 'active' AND ss.end_date <= now() THEN 'expired' ELSE ss.status END";
 
+    addManagerScope(whereConditions, params, "s.id", managerId);
     if (status) {
       params.push(status);
-      whereConditions.push(`ss.status = $${params.length}`);
+      whereConditions.push(`(${effectiveStatus}) = $${params.length}`);
     }
 
     if (schoolId) {
@@ -787,10 +749,11 @@ const PlatformRepository = {
         s.code AS school_code,
         ss.plan_id,
         p.name AS plan_name,
-        p.student_limit,
+        CASE WHEN ss.terms_acceptance_id IS NOT NULL THEN ss.student_limit_snapshot
+             ELSE COALESCE(ss.student_limit_snapshot, p.student_limit) END AS student_limit,
         ss.billing_cycle,
         ss.price_snapshot,
-        ss.status,
+        ${effectiveStatus} AS status,
         ss.start_date,
         ss.end_date,
         ss.created_at,
@@ -833,11 +796,12 @@ const PlatformRepository = {
   // TRANSACTIONS
   // =========================================================================
 
-  async listTransactions({ page = 1, limit = 20, status, schoolId, search } = {}) {
+  async listTransactions({ page = 1, limit = 20, status, schoolId, search, managerId } = {}) {
     const offset = (Math.max(1, page) - 1) * limit;
     const whereConditions = [];
     const params = [];
 
+    addManagerScope(whereConditions, params, "s.id", managerId);
     if (status) {
       params.push(status);
       whereConditions.push(`pt.status = $${params.length}`);
@@ -1008,13 +972,14 @@ const PlatformRepository = {
   // REFUNDS MANAGEMENT
   // =========================================================================
 
-  async listRefunds({ page = 1, limit = 20, status, search } = {}) {
+  async listRefunds({ page = 1, limit = 20, status, search, managerId } = {}) {
     const curPage = Math.max(1, Number(page) || 1);
     const curLimit = Math.max(1, Number(limit) || 20);
     const offset = (curPage - 1) * curLimit;
     const whereConditions = [];
     const params = [];
 
+    addManagerScope(whereConditions, params, "s.id", managerId);
     if (status) {
       params.push(status);
       whereConditions.push(`pr.status = $${params.length}`);

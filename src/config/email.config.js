@@ -1,14 +1,13 @@
 
 /**
  * EDUX EMAIL SERVICE
- * Provider: Resend Email API
- * Transport: HTTPS (443)
- * Compatible with Render Free
+ * Provider: Resend Email API or configured SMTP.
  *
  * Node.js >= 18 required.
  */
 
 const RESEND_API_URL = "https://api.resend.com/emails";
+const nodemailer = require("nodemailer");
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -19,12 +18,17 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function getEmailConfig() {
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.EMAIL_FROM?.trim();
+  if (apiKey && from) return { apiKey, from };
 
-  if (!apiKey || !from) {
-    throw new Error("EMAIL_NOT_CONFIGURED");
+  const host = process.env.SMTP_HOST?.trim();
+  const port = Number(process.env.SMTP_PORT);
+  const user = process.env.EMAIL?.trim();
+  const pass = process.env.EMAIL_PASSWORD;
+  if (host && Number.isInteger(port) && port > 0 && port <= 65535 && user && pass?.trim()) {
+    return { from: user, smtp: { host, port, auth: { user, pass } } };
   }
 
-  return { apiKey, from };
+  throw Object.assign(new Error("EMAIL_NOT_CONFIGURED"), { code: "EMAIL_NOT_CONFIGURED" });
 }
 
 // ==========================================
@@ -70,8 +74,9 @@ const EmailService = {
     subject,
     message,
     html,
+    attachments,
   }) {
-    const { apiKey, from } = getEmailConfig();
+    const { apiKey, from, smtp } = getEmailConfig();
 
     let toRecipients = normalizeEmails(to);
     const bccRecipients = normalizeEmails(bcc);
@@ -125,12 +130,41 @@ const EmailService = {
     if (typeof html === "string" && html) {
       payload.html = html;
     }
+    if (attachments?.length) payload.attachments = attachments;
 
     if (!payload.text && !payload.html) {
       throw new Error("EMAIL_CONTENT_REQUIRED");
     }
 
     try {
+      if (smtp) {
+        const transport = nodemailer.createTransport({
+          ...smtp,
+          secure: smtp.port === 465,
+          requireTLS: smtp.port !== 465,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 20000,
+        });
+        try {
+          const info = await transport.sendMail({
+            ...payload,
+            ...(attachments?.length ? {
+              attachments: attachments.map(({ content, ...attachment }) => ({
+                ...attachment,
+                content: Buffer.from(content, "base64"),
+              })),
+            } : {}),
+          });
+          if (!info.accepted?.length) {
+            throw Object.assign(new Error("SMTP_RECIPIENT_REJECTED"), { code: "SMTP_RECIPIENT_REJECTED" });
+          }
+          return { accepted: true, messageId: info.messageId, acceptedRecipients: info.accepted };
+        } finally {
+          transport.close();
+        }
+      }
+
       const response = await fetch(RESEND_API_URL, {
         method: "POST",
         headers: {

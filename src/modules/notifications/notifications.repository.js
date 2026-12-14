@@ -220,7 +220,7 @@ const NotificationsRepository = {
   /**
  * Bulk tạo notifications theo Tenant Scope
  */
-  async bulkCreate(notifications) {
+  async bulkCreate(notifications, db = pool) {
     if (!Array.isArray(notifications) || notifications.length === 0) {
       return [];
     }
@@ -278,7 +278,7 @@ const NotificationsRepository = {
     RETURNING *
   `;
 
-    const { rows } = await pool.query(
+    const { rows } = await db.query(
       query,
       params
     );

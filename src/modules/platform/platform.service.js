@@ -2,8 +2,10 @@
 
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
-const { pool } = require("../../config/db.config");
+const { pool, withTransaction } = require("../../config/db.config");
+const campusService = require("./campus.service");
 const EmailService = require("../../config/email.config");
+const { issueSchoolAdminInvitation, sendSchoolAdminInvitation } = require("./campusAdminInvitation");
 const platformRepository = require("./platform.repository");
 const platformAuditService = require("./platformAudit.service");
 const notificationsRepository = require("../notifications/notifications.repository");
@@ -250,33 +252,6 @@ const PlatformService = {
     return await platformRepository.listSchools(filter);
   },
 
-  async getSchoolDetails(schoolId) {
-    const school = await platformRepository.getSchoolById(schoolId);
-    if (!school) {
-      const err = new Error("School not found");
-      err.status = 404;
-      throw err;
-    }
-    return school;
-  },
-
-  async createSchool(_input = {}, { actorId, actorRole, ipAddress } = {}) {
-    // A manager never supplies a school name or code. The tenant is handed
-    // over first; its school_admin supplies profile data during setup.
-    const school = await platformRepository.createSchool();
-
-    await platformAuditService.log({
-      actorId,
-      actorRole,
-      action: "CREATE_SCHOOL",
-      targetType: "school",
-      targetId: school.id,
-      metadata: { code: school.code, status: school.status },
-      ipAddress,
-    });
-
-    return school;
-  },
 
   async lockSchool(schoolId, reason, { actorId, actorRole, ipAddress } = {}) {
     const locked = await platformRepository.lockSchool(schoolId, reason);
@@ -384,100 +359,23 @@ const PlatformService = {
   // HANDOVER & INVITATION
   // =========================================================================
 
-  async inviteSchoolAdmin({ schoolId, email }, { actorId, actorRole, ipAddress } = {}) {
-    if (!email) {
-      const err = new Error("Recipient email is required");
-      err.status = 400;
-      throw err;
-    }
-
-    const school = await platformRepository.getSchoolById(schoolId);
-    if (!school) {
-      const err = new Error("School not found");
-      err.status = 404;
-      throw err;
-    }
-
-    // Generate random raw token and store its SHA-256 hash
-    const rawToken = crypto.randomBytes(32).toString("hex");
-    const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-
-    const invitation = await platformRepository.createInvitation({
-      schoolId,
-      recipientEmail: email,
-      tokenHash,
-      invitedBy: actorId,
-      expiresAt,
-    });
-
-    await platformAuditService.log({
-      actorId,
-      actorRole,
-      action: "INVITE_SCHOOL_ADMIN",
-      targetType: "school",
-      targetId: schoolId,
-      metadata: { email, invitationId: invitation.id },
-      ipAddress,
-    });
-
-    const clientUrl = process.env.CLIENT_URL || "http://localhost:5173";
-    const invitePath = `/onboarding?token=${rawToken}`;
-    const fullInviteUrl = `${clientUrl}${invitePath}`;
-
-    // Send invitation email in the background
-    setImmediate(async () => {
-      try {
-        await EmailService.sendEmail({
-          to: email,
-          subject: `[EDUX] Thư mời tiếp nhận Quản trị trường: ${school.name}`,
-          message: `Xin chào,\n\nBạn đã được Ban Quản trị Nền tảng EDUX mời tiếp nhận quyền Quản trị viên (School Admin) cho cơ sở trường học "${school.name}" (${school.code}).\n\nVui lòng truy cập liên kết sau để thiết lập mật khẩu và bắt đầu quản trị trường:\n${fullInviteUrl}\n\nLiên kết này có hiệu lực trong vòng 7 ngày.\n\nTrân trọng,\nBan Quản trị EDUX`,
-          html: `
-            <div style="max-width: 600px; margin: 0 auto; font-family: 'Segoe UI', Arial, sans-serif; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-              <div style="background: linear-gradient(135deg, #1e40af, #3b82f6); padding: 24px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 22px; font-weight: 700;">EDUX PLATFORM</h1>
-                <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.9;">Cổng tiếp nhận Quản trị Trường học</p>
-              </div>
-              <div style="padding: 28px 24px;">
-                <h2 style="margin: 0 0 16px; font-size: 18px; color: #0f172a;">Lời mời tiếp nhận cơ sở đào tạo</h2>
-                <p style="font-size: 14px; color: #334155; line-height: 1.6;">
-                  Xin chào <strong>${email}</strong>,<br/><br/>
-                  Bạn vừa được Ban Quản trị Nền tảng EDUX mời tiếp nhận quyền <strong>Quản trị viên (School Admin)</strong> cho cơ sở:
-                </p>
-                <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin: 16px 0;">
-                  <p style="margin: 0 0 8px; font-weight: 600; color: #1e40af; font-size: 16px;">${school.name}</p>
-                  <p style="margin: 0; font-size: 13px; color: #64748b;">Mã định danh trường: <strong>${school.code}</strong></p>
-                </div>
-                <div style="text-align: center; margin: 28px 0;">
-                  <a href="${fullInviteUrl}" style="background-color: #2563eb; color: #ffffff; padding: 12px 28px; border-radius: 6px; font-weight: 600; font-size: 15px; text-decoration: none; display: inline-block;">Kích hoạt & Tiếp nhận trường</a>
-                </div>
-                <p style="font-size: 12px; color: #94a3b8; line-height: 1.5;">
-                  * Liên kết mời tiếp nhận này có hiệu lực trong vòng <strong>7 ngày</strong>.<br/>
-                  Nếu nút trên không hoạt động, bạn có thể dán đường dẫn sau vào trình duyệt:<br/>
-                  <a href="${fullInviteUrl}" style="color: #2563eb; word-break: break-all;">${fullInviteUrl}</a>
-                </p>
-              </div>
-              <div style="background-color: #f1f5f9; padding: 14px 20px; text-align: center; font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0;">
-                © 2026 EDUX System. All rights reserved.
-              </div>
-            </div>
-          `,
-        });
-        console.log(`[Invitation Email] Sent successfully to ${email}`);
-      } catch (mailErr) {
-        console.warn(`[Invitation Email] Failed to send to ${email}:`, mailErr.message);
+  async inviteSchoolAdmin({ schoolId, email }, actor) {
+    const issued = await withTransaction(async (client) => {
+      const school = await campusService.lockCampus(client, schoolId, actor);
+      const primaryEmail = school.deployment_representative_email;
+      if (primaryEmail && actor.actorRole !== "manager") {
+        throw campusService.failure(403, "The assigned Manager can resend the School Admin invitation");
       }
+      const enteredEmail = String(email || "").trim().toLowerCase();
+      if (primaryEmail && enteredEmail && enteredEmail !== primaryEmail) {
+        throw campusService.failure(400, "Use the campus's verified School Admin email");
+      }
+      const recipient = primaryEmail || enteredEmail || school.onboarding_admin_email || "";
+      const invitation = await issueSchoolAdminInvitation(client, school, actor, recipient);
+      if (!invitation) throw campusService.failure(409, "The main School Admin already has access");
+      return invitation;
     });
-
-    // In local/sandbox development or demo, return the rawToken & invite URL for easy testing
-    return {
-      invitationId: invitation.id,
-      recipientEmail: invitation.recipient_email,
-      expiresAt: invitation.expires_at,
-      rawToken,
-      inviteUrl: invitePath,
-      fullInviteUrl,
-    };
+    return sendSchoolAdminInvitation(issued);
   },
 
   async verifyInvitation(rawToken) {
@@ -511,24 +409,24 @@ const PlatformService = {
     return invitation;
   },
 
-  async acceptInvitation({ rawToken, userId }) {
-    if (!rawToken) {
+  async acceptInvitation({ rawToken, userId, fullName, password }) {
+    if (typeof rawToken !== "string" || !/^[a-f0-9]{64}$/.test(rawToken)) {
       const err = new Error("Token is required");
       err.status = 400;
       throw err;
     }
 
     const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-    const invitation = await platformRepository.acceptInvitation({ tokenHash, userId });
-
-    await platformAuditService.log({
-      actorId: userId,
-      actorRole: "school_admin",
-      action: "ACCEPT_SCHOOL_INVITATION",
-      targetType: "school",
-      targetId: invitation.school_id,
-      metadata: { invitationId: invitation.id },
-    });
+    let passwordHash;
+    if (!userId) {
+      if (typeof fullName !== "string" || !fullName.trim() || fullName.length > 150 ||
+          typeof password !== "string" || password.length < 8 || Buffer.byteLength(password, "utf8") > 72) {
+        throw campusService.failure(400, "Enter your name and a password of 8 to 72 bytes");
+      }
+      await this.verifyInvitation(rawToken);
+      passwordHash = await bcrypt.hash(password, 12);
+    }
+    const invitation = await platformRepository.acceptInvitation({ tokenHash, userId, fullName, passwordHash });
 
     return {
       schoolId: invitation.school_id,
@@ -546,58 +444,37 @@ const PlatformService = {
   },
 
   async remindSubscriptionRenewal(subscriptionId, { actorId, actorRole, ipAddress } = {}) {
-    const { rows: subRows } = await pool.query(
-      `SELECT ss.*, s.name AS school_name, sp.name AS plan_name
-       FROM public.school_subscriptions ss
-       JOIN public.schools s ON s.id = ss.school_id
-       LEFT JOIN public.subscription_plans sp ON sp.id = ss.plan_id
-       WHERE ss.id = $1 LIMIT 1`,
-      [subscriptionId]
-    );
-
-    if (!subRows[0]) {
-      const err = new Error("Hợp đồng thuê không tồn tại");
-      err.status = 404;
-      throw err;
-    }
-
-    const sub = subRows[0];
-    const { rows: adminRows } = await pool.query(
-      `SELECT sm.user_id, u.email, up.full_name
-       FROM public.school_memberships sm
-       JOIN public.users u ON u.id = sm.user_id
-       LEFT JOIN public.user_profiles up ON up.user_id = u.id
-       WHERE sm.school_id = $1 AND sm.role = 'school_admin' AND sm.status = 'active' AND u.is_active = TRUE`,
-      [sub.school_id]
-    );
-
-    if (adminRows.length === 0) {
-      const err = new Error("Không tìm thấy tài khoản Quản trị trường (School Admin) đang hoạt động để gửi thông báo nhắc nhở.");
-      err.status = 400;
-      throw err;
-    }
-
-    const endDateStr = sub.end_date ? new Date(sub.end_date).toLocaleDateString("vi-VN") : "sắp tới";
-    const notifications = adminRows.map((row) => ({
-      userId: row.user_id,
-      title: "Nhắc nhở gia hạn hợp đồng EDUX",
-      message: `Gói dịch vụ "${sub.plan_name || 'EDUX'}" của trường bạn sẽ hết hạn vào ngày ${endDateStr}. Vui lòng kiểm tra và gia hạn tại mục Cài đặt trường / Billing để duy trì dịch vụ.`,
-      type: "renewal_reminder",
-      related_entity_type: "school_subscription",
-      related_entity_id: sub.id,
-      notification_scope: "school",
-      school_id: sub.school_id,
-    }));
-
-    let created = [];
-    try {
-      created = await notificationsRepository.bulkCreate(notifications);
-    } catch (createErr) {
-      // Fallback safely to system_announcement in case of DB constraint variation
-      console.warn("[remindSubscriptionRenewal] Retrying with system_announcement fallback:", createErr.message);
-      const fallbackNotifs = notifications.map(n => ({ ...n, type: "system_announcement" }));
-      created = await notificationsRepository.bulkCreate(fallbackNotifs);
-    }
+    const { sub, adminRows, endDateStr, created } = await withTransaction(async (client) => {
+      if (!/^[a-f0-9-]{36}$/i.test(subscriptionId)) throw campusService.failure(400, "Invalid subscription ID");
+      const { rows } = await client.query(
+        `SELECT ss.*, s.name AS school_name, sp.name AS plan_name
+         FROM public.school_subscriptions ss JOIN public.schools s ON s.id = ss.school_id
+         LEFT JOIN public.subscription_plans sp ON sp.id = ss.plan_id WHERE ss.id = $1`, [subscriptionId]
+      );
+      const sub = rows[0];
+      if (!sub) throw campusService.failure(404, "Hợp đồng thuê không tồn tại");
+      await campusService.lockCampus(client, sub.school_id, { actorId, actorRole });
+      const { rows: adminRows } = await client.query(
+        `SELECT sm.user_id, u.email, up.full_name
+         FROM public.school_memberships sm
+         JOIN public.users u ON u.id = sm.user_id AND u.is_active
+         LEFT JOIN public.user_profiles up ON up.user_id = u.id
+         WHERE sm.school_id = $1 AND sm.role = 'school_admin' AND sm.status = 'active'`, [sub.school_id]
+      );
+      if (!adminRows.length) throw campusService.failure(400, "Không tìm thấy School Admin đang hoạt động.");
+      const endDateStr = new Date(sub.end_date).toLocaleDateString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" });
+      const created = await notificationsRepository.bulkCreate(adminRows.map(({ user_id }) => ({
+        userId: user_id,
+        title: "Nhắc nhở gia hạn hợp đồng EDUX",
+        message: `Gói dịch vụ "${sub.plan_name || "EDUX"}" của cơ sở có ngày hết hạn ${endDateStr}. Vui lòng kiểm tra và gia hạn tại Hồ sơ trường.`,
+        type: "renewal_reminder",
+        related_entity_type: "school_subscription",
+        related_entity_id: sub.id,
+        notification_scope: "school",
+        school_id: sub.school_id,
+      })), client);
+      return { sub, adminRows, endDateStr, created };
+    });
     emitCreatedNotifications(created);
 
     // Send renewal reminder emails

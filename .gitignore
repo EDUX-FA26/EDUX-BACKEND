@@ -255,3 +255,4 @@ test/
 # ============================================
 
 *.md
+!/docs/fpt-private-campus-rollout.md
