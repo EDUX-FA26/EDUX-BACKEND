@@ -44,13 +44,16 @@ async function requireSchoolContext(req, res, next) {
         ? schoolIdHeader.trim()
         : null;
 
-    if (!requestedSchoolId) {
+    if (!requestedSchoolId && schoolIdHeader === undefined) {
       // Fallback: Tự động lấy school_id active của user nếu request không mang theo header (như fetch file/preview hoặc iframe)
       const { rows: fallbackRows } = await pool.query(
-        `SELECT school_id FROM public.school_memberships WHERE user_id = $1 AND status = 'active' ORDER BY created_at ASC LIMIT 1`,
+        `SELECT sm.school_id FROM public.school_memberships sm
+         JOIN public.schools s ON s.id = sm.school_id
+         WHERE sm.user_id = $1 AND sm.status = 'active' AND (to_jsonb(s)->>'deleted_at') IS NULL
+         LIMIT 2`,
         [userId]
       );
-      if (fallbackRows.length > 0) {
+      if (fallbackRows.length === 1) {
         requestedSchoolId = fallbackRows[0].school_id;
       }
     }
@@ -79,6 +82,8 @@ async function requireSchoolContext(req, res, next) {
         s.name AS school_name,
         s.slug AS school_slug,
         s.status AS school_status,
+        (to_jsonb(s)->>'fpt_approved_at') IS NOT NULL AS approved_campus,
+        COALESCE((to_jsonb(s)->>'requires_service_activation')::boolean, FALSE) AS requires_activation,
 
         -- to_jsonb keeps existing Admin/Lecturer/Student accounts working
         -- before the additive SaaS migration is applied. Missing columns
@@ -138,10 +143,10 @@ async function requireSchoolContext(req, res, next) {
 
     // Suspended school (e.g. overdue contract):
     // School Admin is allowed to access billing/settings to renew
-    const isBillingOrSettingsPath =
-      req.originalUrl &&
-      (req.originalUrl.includes("/billing") ||
-        req.originalUrl.includes("/schools/settings"));
+    const schoolPath = (req.originalUrl || "").split("?")[0].replace(/\/$/, "");
+    const isBillingOrSettingsPath = /^\/api\/schools\/(context|admin\/context|setup|settings|support|billing\/plans|billing\/checkout|billing\/status\/[0-9]+)$/.test(schoolPath)
+      || schoolPath === "/api/users/me"
+      || (membership.approved_campus && /^\/api\/notifications(?:\/(?:unread|read-all|[0-9a-f-]{36}(?:\/read)?))?$/i.test(schoolPath));
 
     if (membership.school_status === "suspended") {
       if (membership.role === "school_admin" && isBillingOrSettingsPath) {
@@ -157,17 +162,27 @@ async function requireSchoolContext(req, res, next) {
       }
     }
 
-    // Pending tenant (not yet set up):
-    // Only school_admin can access to complete onboarding/setup and billing
-    if (
-      ["new", "pending_setup"].includes(membership.school_status) &&
-      membership.role !== "school_admin"
-    ) {
+    const pendingSetup = ["new", "pending_setup"].includes(membership.school_status);
+    let academicAccess = membership.school_status === "active";
+    if (membership.requires_activation) {
+      const { rows: subscriptions } = await pool.query(
+        `SELECT 1 FROM public.school_subscriptions
+         WHERE school_id = $1 AND status = 'active' AND start_date <= now()
+           AND end_date > now() AND terms_acceptance_id IS NOT NULL`,
+        [requestedSchoolId]
+      );
+      academicAccess = academicAccess && membership.setup_completed && subscriptions.length > 0;
+    }
+    const canRemediate = membership.role === "school_admin" && isBillingOrSettingsPath;
+    if ((membership.requires_activation || pendingSetup) && !academicAccess && !canRemediate) {
       return res.status(403).json({
         success: false,
-        code: "SCHOOL_PENDING_SETUP",
-        message: "Trường học đang trong quá trình thiết lập ban đầu.",
+        code: pendingSetup ? "SCHOOL_PENDING_SETUP" : "SCHOOL_SUBSCRIPTION_REQUIRED",
+        message: "Cơ sở cần hoàn tất thiết lập và kích hoạt gói dịch vụ.",
       });
+    }
+    if (["archived", "deleted"].includes(membership.school_status)) {
+      return res.status(403).json({ success: false, code: "SCHOOL_INACTIVE", message: "Campus is inactive" });
     }
 
     // =========================================
@@ -186,6 +201,9 @@ async function requireSchoolContext(req, res, next) {
       schoolSlug: membership.school_slug,
       schoolStatus: membership.school_status,
       setupCompleted: Boolean(membership.setup_completed),
+      approvedCampus: membership.approved_campus,
+      requiresActivation: membership.requires_activation,
+      academicAccess,
     });
 
     return next();

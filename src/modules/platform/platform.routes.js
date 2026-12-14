@@ -7,6 +7,7 @@ const platformNotifications = require("./platformNotifications.routes");
 
 const {
   pool,
+  withTransaction,
 } = require("../../config/db.config");
 
 const {
@@ -15,6 +16,7 @@ const {
   requirePlatformRoles,
 } = require("../../middlewares/requirePlatformAdmin");
 const platformController = require("./platform.controller");
+const { failure, lockCampus, managerScope } = require("./campus.service");
 const { validate } = require("../../middlewares/validate.middleware");
 const {
   broadcastNotificationSchema,
@@ -73,6 +75,8 @@ function createPlatformRouter({ authenticate }) {
   router.post("/plans", requireSuperAdmin, platformController.createPlan);
   router.patch("/plans/:planId", requireSuperAdmin, platformController.updatePlan);
   router.delete("/plans/:planId", requireSuperAdmin, platformController.deletePlan);
+  router.get("/plans/:planId/terms", requireSuperAdmin, platformController.listTerms);
+  router.post("/plans/:planId/terms", requireSuperAdmin, platformController.publishTerms);
   router.get("/revenue", requireSuperAdmin, platformController.revenue);
   router.get("/audit-logs", requireSuperAdmin, platformController.auditLogs);
 
@@ -85,29 +89,51 @@ function createPlatformRouter({ authenticate }) {
   router.post(
     "/notifications/broadcast",
     requirePlatformRoles("superadmin", "manager"),
-    validate(broadcastNotificationSchema.extend({ target: z.enum(["all", "student", "lecturer", "school_admin", "manager"]) })),
+    validate(broadcastNotificationSchema.extend({
+      target: z.enum(["all", "student", "lecturer", "school_admin", "manager"]),
+      schoolId: z.string().uuid().optional(),
+    })),
     async (req, res, next) => {
       try {
         if (req.body.target === "manager" && req.platformAdmin.role !== "superadmin") {
           return res.status(403).json({ success: false, message: "Superadmin access required" });
         }
-        const targetUsers =
-          await adminRepository.findUsersByPlatformTarget(
-            req.body.target
-          );
-        const userIds = targetUsers.map((u) => u.id);
-
-        const notifications = userIds.map((userId) => ({
-          userId,
-          title: req.body.title,
-          message: req.body.message,
-          type: "system_announcement",
-          related_entity_type: "platform_broadcast",
-          notification_scope: "platform",
-          school_id: null,
-        }));
-        const created =
-          await notificationsRepository.bulkCreate(notifications);
+        const managerId = req.platformAdmin.role === "manager" ? req.platformAdmin.userId : null;
+        const schoolId = managerId ? req.body.schoolId : null;
+        if (managerId && !schoolId) {
+          return res.status(400).json({ success: false, message: "Select an assigned campus" });
+        }
+        if (managerId && !["all", "school_admin"].includes(req.body.target)) {
+          return res.status(403).json({ success: false, message: "Managers can notify campus administrators" });
+        }
+        async function saveBroadcast(client) {
+          let targetUsers;
+          if (managerId) {
+            await lockCampus(client, schoolId, { actorId: managerId, actorRole: "manager" });
+            targetUsers = (await client.query(
+              `SELECT DISTINCT u.id, u.email FROM public.school_memberships sm
+               JOIN public.users u ON u.id = sm.user_id AND u.is_active
+               WHERE sm.school_id = $1 AND sm.status = 'active' AND sm.role = 'school_admin'`,
+              [schoolId]
+            )).rows;
+            if (!targetUsers.length) throw failure(404, "No administrator found for the assigned campus");
+          } else {
+            targetUsers = await adminRepository.findUsersByPlatformTarget(req.body.target);
+          }
+          const created = await notificationsRepository.bulkCreate(targetUsers.map(({ id }) => ({
+            userId: id,
+            title: req.body.title,
+            message: req.body.message,
+            type: "system_announcement",
+            related_entity_type: "platform_broadcast",
+            notification_scope: schoolId ? "school" : "platform",
+            school_id: schoolId,
+          })), client);
+          return { created, targetUsers };
+        }
+        const { created, targetUsers } = managerId
+          ? await withTransaction(saveBroadcast)
+          : await saveBroadcast(pool);
 
         emitCreatedNotifications(created);
 
@@ -196,6 +222,9 @@ function createPlatformRouter({ authenticate }) {
 
   router.get("/overview", async (req, res, next) => {
     try {
+      const managerId = req.platformAdmin.role === "manager" ? req.platformAdmin.userId : null;
+      const scope = (school) => managerId ? managerScope(school, "$1") : "TRUE";
+      const scopeParams = managerId ? [managerId] : [];
       const [schoolsResult, subscriptionResult, revenueResult, managerResult, planResult] = await Promise.all([
         pool.query(
         `
@@ -227,6 +256,7 @@ function createPlatformRouter({ authenticate }) {
         LEFT JOIN public.users u
           ON u.id = sm.user_id
 
+        WHERE ${scope("s.id")}
         GROUP BY
           s.id,
           s.name,
@@ -235,27 +265,30 @@ function createPlatformRouter({ authenticate }) {
           s.status
 
         ORDER BY s.name ASC
-        `
+        `, scopeParams
         ),
         pool.query(`
           SELECT
-            COUNT(*) FILTER (WHERE status = 'active')::int AS active_contracts,
-            COUNT(*) FILTER (WHERE status = 'active' AND end_date <= NOW() + INTERVAL '30 days')::int AS expiring_contracts
-          FROM public.school_subscriptions
-        `),
+            COUNT(*) FILTER (WHERE status = 'active' AND end_date > now())::int AS active_contracts,
+            COUNT(*) FILTER (WHERE status = 'active' AND end_date > now() AND end_date <= now() + interval '30 days')::int AS expiring_contracts
+          FROM public.school_subscriptions subscription
+          WHERE ${scope("subscription.school_id")}
+        `, scopeParams),
         pool.query(`
           SELECT COALESCE(SUM(amount), 0)::numeric(15, 2) AS total_revenue
-          FROM public.payment_transactions
-          WHERE status = 'success'
-        `),
-        pool.query(`SELECT COUNT(*)::int AS manager_count FROM public.platform_admins WHERE role = 'manager' AND is_active = TRUE`),
+          FROM public.payment_transactions payment
+          WHERE status = 'success' AND ${scope("payment.school_id")}
+        `, scopeParams),
+        managerId ? { rows: [] } : pool.query(`SELECT COUNT(*)::int AS manager_count FROM public.platform_admins WHERE role = 'manager' AND is_active = TRUE`),
         pool.query(`
           SELECT sp.id, sp.name, COUNT(ss.id)::int AS active_subscriptions
           FROM public.subscription_plans sp
           LEFT JOIN public.school_subscriptions ss ON ss.plan_id = sp.id AND ss.status = 'active'
+            AND ss.end_date > now() AND ${scope("ss.school_id")}
+          WHERE ${managerId ? "sp.is_active" : "TRUE"}
           GROUP BY sp.id, sp.name
           ORDER BY sp.price_monthly ASC
-        `),
+        `, scopeParams),
       ]);
       const schools = schoolsResult.rows;
 
@@ -309,13 +342,23 @@ function createPlatformRouter({ authenticate }) {
   // These routes deliberately never receive a school context, preventing them
   // from being used as a backdoor to learning data.
   router.get("/schools", requirePlatformRoles("superadmin", "manager"), platformController.listSchools);
-  router.post("/schools", requirePlatformRoles("superadmin", "manager"), platformController.createSchool);
+  router.post("/schools", requireSuperAdmin, platformController.createSchool);
+  router.post("/schools/:schoolId/deployment-verification", requireSuperAdmin, platformController.resendCampusVerification);
+  router.post("/schools/:schoolId/deployment-verification/confirmation-email", requireSuperAdmin, platformController.resendCampusConfirmationEmail);
+  router.patch("/schools/:schoolId", requireSuperAdmin, platformController.editCampus);
+  router.put("/schools/:schoolId/manager", requireSuperAdmin, platformController.assignManager);
+  router.get("/schools/:schoolId/assignments", requireSuperAdmin, platformController.listAssignments);
+  router.get("/schools/:schoolId/support", platformController.listSupport);
+  router.patch("/schools/:schoolId/support/:requestId", platformController.updateSupport);
+  router.post("/schools/:schoolId/initialize", platformController.initializeCampus);
+  router.patch("/schools/:schoolId/proposal", platformController.proposePlan);
+  router.patch("/schools/:schoolId/contact", platformController.updateContact);
   router.post("/schools/:schoolId/invitations", requirePlatformRoles("superadmin", "manager"), platformController.inviteSchoolAdmin);
-  router.post("/schools/:schoolId/lock", requirePlatformRoles("superadmin", "manager"), platformController.changeSchoolStatus);
-  router.post("/schools/:schoolId/unlock", requirePlatformRoles("superadmin", "manager"), platformController.changeSchoolStatus);
-  router.post("/schools/:schoolId/suspend", requirePlatformRoles("superadmin", "manager"), platformController.changeSchoolStatus);
-  router.post("/schools/:schoolId/restore", requirePlatformRoles("superadmin", "manager"), platformController.changeSchoolStatus);
-  router.post("/schools/:schoolId/delete", requirePlatformRoles("superadmin", "manager"), platformController.changeSchoolStatus);
+  router.post("/schools/:schoolId/lock", requireSuperAdmin, platformController.changeSchoolStatus);
+  router.post("/schools/:schoolId/unlock", requireSuperAdmin, platformController.changeSchoolStatus);
+  router.post("/schools/:schoolId/suspend", requireSuperAdmin, platformController.changeSchoolStatus);
+  router.post("/schools/:schoolId/restore", requireSuperAdmin, platformController.changeSchoolStatus);
+  router.post("/schools/:schoolId/delete", requireSuperAdmin, platformController.changeSchoolStatus);
   router.get("/subscriptions", requirePlatformRoles("superadmin", "manager"), platformController.listContracts);
   router.post("/subscriptions/:subscriptionId/remind", requirePlatformRoles("superadmin", "manager"), platformController.remindSubscriptionRenewal);
   router.get("/transactions", requirePlatformRoles("superadmin", "manager"), platformController.listTransactions);

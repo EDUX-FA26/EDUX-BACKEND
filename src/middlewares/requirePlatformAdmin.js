@@ -25,11 +25,9 @@ async function requirePlatformAdmin(req, res, next) {
       `
       SELECT
         u.id AS user_id,
-        u.role AS user_role,
-        pa.role AS platform_role,
-        pa.is_active AS platform_is_active
+        pa.role AS platform_role
       FROM public.users u
-      LEFT JOIN public.platform_admins pa
+      INNER JOIN public.platform_admins pa
         ON pa.user_id = u.id AND pa.is_active = TRUE
       WHERE u.id = $1 AND u.is_active = TRUE
       LIMIT 1
@@ -45,14 +43,7 @@ async function requirePlatformAdmin(req, res, next) {
       });
     }
 
-    // Determine platform role:
-    // 1. From platform_admins if active
-    // 2. Fallback to users.role if it's 'superadmin' or 'manager'
-    const role =
-      rows[0].platform_role ||
-      (["superadmin", "manager"].includes(rows[0].user_role)
-        ? rows[0].user_role
-        : null);
+    const role = rows[0].platform_role;
 
     if (!role) {
       return res.status(403).json({
