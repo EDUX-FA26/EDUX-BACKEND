@@ -781,9 +781,24 @@ const GradingService = {
       (normalizedAudit && (normalizedAudit.no_ai_used === true || normalizedAudit.noAiUsed === true))
     );
 
+    // Lấy cấu hình Rubric của bài tập (hoặc mặc định) để đồng bộ 1-1 từ Audit Log -> AI Grading
+    let rawConfigs = null;
+    try {
+      if (auditData?.submission?.assignment_id) {
+        rawConfigs = await AssignmentRepository.getRubricConfigs(auditData.submission.assignment_id);
+      }
+      if (!rawConfigs || rawConfigs.length === 0) {
+        rawConfigs = DEFAULT_RUBRIC_CONFIGS;
+      }
+    } catch (rubricErr) {
+      console.warn('[ART-AI] Failed to fetch assignment rubric configs, using default:', rubricErr?.message || rubricErr);
+      rawConfigs = DEFAULT_RUBRIC_CONFIGS;
+    }
+
     const rubricAuditStats = buildNormalizedRubricAuditForGrading({
       scopes,
       noAiUsed: explicitNoAiFlag,
+      rubricConfigs: rawConfigs,
     });
 
     const hasAiInteractionsInDb = Array.isArray(auditData.aiInteractions) && auditData.aiInteractions.length > 0;
@@ -890,21 +905,8 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
       }
     }
 
-    // 7. Lấy cấu hình Rubric của bài tập (hoặc mặc định) để nạp động vào AI Grading Engine
-    let rawConfigs = null;
-    try {
-      if (auditData?.submission?.assignment_id) {
-        rawConfigs = await AssignmentRepository.getRubricConfigs(auditData.submission.assignment_id);
-      }
-      if (!rawConfigs || rawConfigs.length === 0) {
-        rawConfigs = DEFAULT_RUBRIC_CONFIGS;
-      }
-    } catch (rubricErr) {
-      console.warn('[ART-AI] Failed to fetch assignment rubric configs, using default:', rubricErr?.message || rubricErr);
-      rawConfigs = DEFAULT_RUBRIC_CONFIGS;
-    }
-
-    // Nếu bài tập KHÔNG yêu cầu khai báo AI hoặc sinh viên cam kết Zero-AI: Tự động loại bỏ tiêu chí AI và quy đổi lại tỷ lệ tiêu chí chuyên môn về đúng tổng 10.0
+    // 7. Chuẩn hóa danh sách Rubric Active của bài tập (đã fetch ở bước trên)
+    // Khi bài tập không yêu cầu AI hoặc sinh viên cam kết Zero-AI: giữ nguyên toàn bộ tiêu chí và chuẩn hóa trọng số về 10.0đ
     if (!isAiRequired || isNoAiUsed) {
       rawConfigs = filterAndRescaleRubricsForNonAi(rawConfigs);
     }
@@ -920,23 +922,16 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
         max_score: Number(((Number(c.weight_percent) / 100) * 10).toFixed(2)),
       }));
 
-    // Đảm bảo luôn có ít nhất 1 rubric active
+    // Đảm bảo luôn có ít nhất 1 rubric active (fallback 5 tiêu chí chuẩn mới)
     const finalActiveRubrics = activeRubrics.length > 0
       ? activeRubrics
-      : (!isAiRequired || isNoAiUsed
-          ? [
-              { index: 1, criterion_key: 'PROBLEM_ABSTRACTION', criteria_name: 'Problem Abstraction & Solution Design', weight_percent: 30, max_score: 3.0 },
-              { index: 2, criterion_key: 'IMPLEMENTATION_QUALITY', criteria_name: 'Implementation & Code Quality', weight_percent: 40, max_score: 4.0 },
-              { index: 3, criterion_key: 'CRITICAL_EVALUATION', criteria_name: 'Critical Evaluation & Verification', weight_percent: 30, max_score: 3.0 },
-            ]
-          : [
-              { index: 1, criterion_key: 'PROBLEM_ABSTRACTION', criteria_name: 'Problem Abstraction & Solution Design', weight_percent: 20, max_score: 2.0 },
-              { index: 2, criterion_key: 'IMPLEMENTATION_QUALITY', criteria_name: 'Implementation & Code Quality', weight_percent: 30, max_score: 3.0 },
-              { index: 3, criterion_key: 'CRITICAL_EVALUATION', criteria_name: 'Critical Evaluation & Verification', weight_percent: 25, max_score: 2.5 },
-              { index: 4, criterion_key: 'AI_INTERACTION', criteria_name: 'AI Interaction & Prompt Engineering', weight_percent: 15, max_score: 1.5 },
-              { index: 5, criterion_key: 'METACOGNITIVE_REFLECTION', criteria_name: 'Metacognitive Reflection & Transparency', weight_percent: 10, max_score: 1.0 },
-            ]
-        );
+      : [
+          { index: 1, criterion_key: 'DECOMPOSITION', criteria_name: 'Decomposition', weight_percent: 20, max_score: 2.0 },
+          { index: 2, criterion_key: 'PATTERN_RECOGNITION', criteria_name: 'Pattern Recognition', weight_percent: 20, max_score: 2.0 },
+          { index: 3, criterion_key: 'ABSTRACTION', criteria_name: 'Abstraction', weight_percent: 25, max_score: 2.5 },
+          { index: 4, criterion_key: 'ALGORITHMIC_THINKING', criteria_name: 'Algorithmic Thinking', weight_percent: 25, max_score: 2.5 },
+          { index: 5, criterion_key: 'REFLECTION', criteria_name: 'Reflection', weight_percent: 10, max_score: 1.0 },
+        ];
 
     // 8. Chạy song song (Promise.all): (1) Thanh tra AI Audit & Rubric và (2) Sinh 3 câu hỏi vấn đáp từ AST
     // Mỗi bước hoàn thành sẽ tự động lưu cache từng phần xuống PostgreSQL ngay lập tức.

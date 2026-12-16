@@ -351,7 +351,7 @@ const AssignmentRepository = {
   async getRubricConfigs(assignmentId, client = pool) {
     const query = `
       SELECT 
-        id, assignment_id, criterion_key, criterion_name, is_enabled, weight_percent, display_order
+        id, assignment_id, criterion_key, criterion_name, is_enabled, weight_percent, display_order, description
       FROM assignment_rubric_configs
       WHERE assignment_id = $1
       ORDER BY display_order ASC;
@@ -372,8 +372,8 @@ const AssignmentRepository = {
       const item = configs[i];
       const query = `
         INSERT INTO assignment_rubric_configs (
-          school_id, assignment_id, criterion_key, criterion_name, is_enabled, weight_percent, display_order
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+          school_id, assignment_id, criterion_key, criterion_name, is_enabled, weight_percent, display_order, description
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING *;
       `;
       const values = [
@@ -383,7 +383,8 @@ const AssignmentRepository = {
         item.criterion_name,
         item.is_enabled !== false,
         parseInt(item.weight_percent, 10) || 0,
-        parseInt(item.display_order, 10) || (i + 1)
+        parseInt(item.display_order, 10) || (i + 1),
+        item.description || ''
       ];
       const { rows } = await client.query(query, values);
       saved.push(rows[0]);
