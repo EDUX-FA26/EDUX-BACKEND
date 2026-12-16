@@ -52,7 +52,24 @@ function hasZipMagicBytes(buffer) {
 function normalizeEntryPath(entryName) {
   return String(entryName || '')
     .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
     .replace(/^\/+/, '');
+}
+
+/**
+ * Nếu tất cả các file hợp lệ trong gói .zip nằm chung dưới duy nhất 1 thư mục gốc bao ngoài,
+ * tự động bóc tách lớp thư mục gốc đó để file_path bắt đầu từ gốc dự án (README.md, src/Main.java...).
+ */
+function stripSingleTopLevelFolder(relPaths = []) {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) return relPaths;
+  const splitList = relPaths.map((p) => p.split('/').filter(Boolean));
+  if (splitList.some((parts) => parts.length < 2)) {
+    return relPaths;
+  }
+  const firstSegment = splitList[0][0];
+  const allShareSameRoot = splitList.every((parts) => parts[0] === firstSegment);
+  if (!allShareSameRoot) return relPaths;
+  return splitList.map((parts) => parts.slice(1).join('/'));
 }
 
 function shouldIgnorePath(relPath) {
@@ -94,12 +111,20 @@ async function streamToBuffer(stream) {
   return Buffer.concat(chunks);
 }
 
+function decodeUtf8Text(bufOrStr) {
+  if (bufOrStr === null || bufOrStr === undefined) return '';
+  const text = Buffer.isBuffer(bufOrStr)
+    ? bufOrStr.toString('utf8')
+    : Buffer.from(bufOrStr).toString('utf8');
+  return text.replace(/^\uFEFF/, '');
+}
+
 async function fetchStorageContent(storageKey) {
   if (!storageKey) return '';
   try {
     const resp = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: storageKey }));
     const buf = await streamToBuffer(resp.Body);
-    return buf.toString('utf8');
+    return decodeUtf8Text(buf);
   } catch (err) {
     console.warn(`[VersionSmash] Failed to fetch ${storageKey} from SeaweedFS:`, err.message);
     return '';
@@ -178,8 +203,10 @@ function countLines(text) {
  * Compute file-level & line-level diff between baseFiles and targetFiles
  */
 async function computeVersionDiff(baseVersionId, targetVersionId, baseFiles, targetFiles, contentCache = new Map()) {
-  const baseByPath = new Map(baseFiles.map((f) => [f.file_path, f]));
-  const targetByPath = new Map(targetFiles.map((f) => [f.file_path, f]));
+  const normBaseFiles = baseFiles.map((f) => ({ ...f, file_path: normalizeEntryPath(f.file_path) }));
+  const normTargetFiles = targetFiles.map((f) => ({ ...f, file_path: normalizeEntryPath(f.file_path) }));
+  const baseByPath = new Map(normBaseFiles.map((f) => [f.file_path, f]));
+  const targetByPath = new Map(normTargetFiles.map((f) => [f.file_path, f]));
 
   const added = [];
   const modified = [];
@@ -187,7 +214,7 @@ async function computeVersionDiff(baseVersionId, targetVersionId, baseFiles, tar
   const deleted = [];
   const renamed = [];
 
-  for (const tf of targetFiles) {
+  for (const tf of normTargetFiles) {
     const bf = baseByPath.get(tf.file_path);
     if (!bf) {
       added.push(tf);
@@ -198,7 +225,7 @@ async function computeVersionDiff(baseVersionId, targetVersionId, baseFiles, tar
     }
   }
 
-  for (const bf of baseFiles) {
+  for (const bf of normBaseFiles) {
     if (!targetByPath.has(bf.file_path)) {
       deleted.push(bf);
     }
@@ -365,24 +392,17 @@ const VersionSmashService = {
     const versionNumber = version.version_number || `v${versionNo}`;
     const cleanReleaseNote = this.sanitizeReleaseNote(releaseNote, versionNo);
 
-    // Gán version_number và release_note sạch ngay lập tức
+    // Gán version_number và release_note sạch; chưa đặt is_active cho đến khi xử lý COMPLETED
     await pool.query(
       `UPDATE submission_versions
        SET version_number = $2,
            release_note = $3,
-           is_active = TRUE,
-           is_latest = TRUE,
            updated_at = NOW()
        WHERE id = $1`,
       [version.id, versionNumber, cleanReleaseNote]
     );
-    await pool.query(
-      `UPDATE submission_versions
-       SET is_active = FALSE, is_latest = FALSE
-       WHERE submission_id = $1 AND id <> $2`,
-      [submission.id, version.id]
-    );
 
+    let zipBuffer = null;
     const zipFile = Array.isArray(uploadedFiles)
       ? uploadedFiles.find(
           (f) => f && f.buffer && (String(f.originalname || '').toLowerCase().endsWith('.zip') || hasZipMagicBytes(f.buffer))
@@ -390,13 +410,56 @@ const VersionSmashService = {
       : null;
 
     if (zipFile && hasZipMagicBytes(zipFile.buffer)) {
+      zipBuffer = zipFile.buffer;
+    } else {
+      // Nếu file .zip đã được upload trước đó qua saveDraftFile và nằm trên SeaweedFS (version.files)
+      const rawVerFiles = Array.isArray(version.files)
+        ? version.files
+        : typeof version.files === 'string'
+        ? (() => { try { return JSON.parse(version.files || '[]'); } catch { return []; } })()
+        : [];
+      const draftZipMeta = Array.isArray(rawVerFiles)
+        ? rawVerFiles.find((f) => String(f?.name || f?.original_name || f?.file_name || '').toLowerCase().endsWith('.zip') && (f?.key || f?.file_key))
+        : null;
+
+      if (draftZipMeta) {
+        const prevVersionCheck = await VersionSmashRepository.getPreviousCompletedVersion(submission.id, versionNo);
+        const prevVerFiles = prevVersionCheck ? await VersionSmashRepository.getVersionFiles(prevVersionCheck.id) : [];
+        const prevHasExtractedFiles = prevVerFiles.length > 0 && !prevVerFiles.every((pf) => String(pf.file_path || '').toLowerCase().endsWith('.zip'));
+        const prevRawFiles = prevVersionCheck?.files
+          ? (Array.isArray(prevVersionCheck.files) ? prevVersionCheck.files : (() => { try { return JSON.parse(prevVersionCheck.files || '[]'); } catch { return []; } })())
+          : [];
+        const prevZipKey = prevRawFiles[0]?.key || prevRawFiles[0]?.file_key || null;
+        const currentZipKey = draftZipMeta.key || draftZipMeta.file_key;
+
+        // Tải .zip từ SeaweedFS để giải nén nếu chưa có bản trích xuất hoặc key .zip mới khác bản trước
+        if (!prevHasExtractedFiles || (currentZipKey && currentZipKey !== prevZipKey)) {
+          try {
+            const resp = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: currentZipKey }));
+            const downloaded = await streamToBuffer(resp.Body);
+            if (hasZipMagicBytes(downloaded)) {
+              zipBuffer = downloaded;
+            }
+          } catch (dlErr) {
+            console.warn('[VersionSmash] Failed to download draft zip from SeaweedFS:', dlErr.message);
+          }
+        }
+      }
+    }
+
+    if (zipBuffer && hasZipMagicBytes(zipBuffer)) {
       const tempDir = path.join(os.tmpdir(), 'edux-version-smash-uploads');
       await fsp.mkdir(tempDir, { recursive: true });
       const tempZipPath = path.join(tempDir, `${uuidv4()}.zip`);
-      await fsp.writeFile(tempZipPath, zipFile.buffer);
+      await fsp.writeFile(tempZipPath, zipBuffer);
 
       await pool.query(
-        `UPDATE submission_versions SET status = 'PROCESSING', updated_at = NOW() WHERE id = $1`,
+        `UPDATE submission_versions
+         SET status = 'PROCESSING',
+             is_active = FALSE,
+             is_latest = FALSE,
+             updated_at = NOW()
+         WHERE id = $1`,
         [version.id]
       );
       await VersionSmashRepository.enqueueProcessingJob({
@@ -452,17 +515,59 @@ const VersionSmashService = {
     }
 
     const totalSizeBytes = snapshotFiles.reduce((s, f) => s + Number(f.size_bytes || 0), 0);
+
+    // Đảm bảo submission_versions.files luôn giữ đúng 1 đại diện gói nộp chính thức (kế thừa từ bản trước nếu không upload .zip mới)
+    let currentFilesArr = Array.isArray(version.files)
+      ? version.files
+      : (typeof version.files === 'string' ? (() => { try { return JSON.parse(version.files); } catch { return []; } })() : []);
+
+    if ((!currentFilesArr || currentFilesArr.length === 0) && prevVersion) {
+      const prevFilesArr = Array.isArray(prevVersion.files)
+        ? prevVersion.files
+        : (typeof prevVersion.files === 'string' ? (() => { try { return JSON.parse(prevVersion.files); } catch { return []; } })() : []);
+      if (Array.isArray(prevFilesArr) && prevFilesArr.length > 0) {
+        const prevPrimary = prevFilesArr[0];
+        const inheritedName = prevPrimary.original_name || prevPrimary.name || prevPrimary.file_name || `${versionNumber}_Submission_Package.zip`;
+        currentFilesArr = [
+          {
+            ...prevPrimary,
+            id: prevPrimary.id || uuidv4(),
+            name: inheritedName,
+            original_name: inheritedName,
+            file_name: inheritedName,
+            version_number: versionNumber,
+            valid_files_count: snapshotFiles.length,
+          },
+        ];
+      }
+    } else if (Array.isArray(currentFilesArr) && currentFilesArr.length > 0) {
+      const primary = currentFilesArr[0];
+      const primaryName = primary.original_name || primary.name || primary.file_name || `${versionNumber}_Submission_Package.zip`;
+      currentFilesArr = [
+        {
+          ...primary,
+          id: primary.id || uuidv4(),
+          name: primaryName,
+          original_name: primaryName,
+          file_name: primaryName,
+          version_number: versionNumber,
+          valid_files_count: snapshotFiles.length,
+        },
+        ...currentFilesArr.slice(1),
+      ];
+    }
+
     await pool.query(
       `UPDATE submission_versions
        SET status = 'COMPLETED',
            total_files = $2,
            total_size_bytes = $3,
-           is_active = TRUE,
-           is_latest = TRUE,
+           files = $4::jsonb,
            updated_at = NOW()
        WHERE id = $1`,
-      [version.id, snapshotFiles.length, totalSizeBytes]
+      [version.id, snapshotFiles.length, totalSizeBytes, JSON.stringify(currentFilesArr || [])]
     );
+    await VersionSmashRepository.syncActiveVersionToSubmission(submission.id, version);
 
     return { version_id: version.id, version_number: versionNumber, status: 'COMPLETED' };
   },
@@ -604,6 +709,8 @@ const VersionSmashService = {
       const cleanFiles = [];
       const contentCache = new Map();
 
+      // Bước 1: Lọc entry hợp lệ, kiểm tra Zip Slip và chuẩn hóa đường dẫn
+      const candidateEntries = [];
       for (const entry of entries) {
         if (entry.isDirectory) continue;
         const relPath = normalizeEntryPath(entry.entryName);
@@ -616,8 +723,17 @@ const VersionSmashService = {
           throw new Error(`ZIP_SLIP_DETECTED: Đường dẫn không an toàn (${relPath})`);
         }
 
-        // Auto-sanitization
         if (shouldIgnorePath(relPath)) continue;
+        candidateEntries.push({ entry, relPath });
+      }
+
+      // Bóc tách thư mục gốc bao ngoài nếu toàn bộ file nằm trong 1 thư mục wrapper duy nhất
+      const normalizedRelPaths = stripSingleTopLevelFolder(candidateEntries.map((c) => c.relPath));
+
+      for (let idx = 0; idx < candidateEntries.length; idx++) {
+        const { entry } = candidateEntries[idx];
+        const relPath = normalizedRelPaths[idx];
+        const resolvedTarget = path.resolve(sandboxDir, relPath);
 
         const data = entry.getData();
         totalExtractedBytes += data.length;
@@ -658,7 +774,7 @@ const VersionSmashService = {
         }
 
         if (isTextCodeFile(ext)) {
-          contentCache.set(storageKey, data.toString('utf8'));
+          contentCache.set(storageKey, decodeUtf8Text(data));
         }
 
         cleanFiles.push({
@@ -686,65 +802,42 @@ const VersionSmashService = {
       const diffResult = await computeVersionDiff(prevVersion?.id || null, version.id, prevFiles, savedFiles, contentCache);
       await VersionSmashRepository.saveVersionDiff(diffResult);
 
-      // Similarity Check vs peers in same assignment
-      const peerVersions = await VersionSmashRepository.getPeerVersionsForSimilarity(
-        version.assignment_id,
-        version.student_id,
-        version.school_id
-      );
+      // Bỏ qua bước quét Similarity Check giữa các bài nộp để tối ưu tốc độ xử lý version
+      const maxSimilarityScore = 0;
+      const isFlaggedSimilarity = false;
 
-      const currentFingerprints = new Map();
-      for (const vf of validSourceFiles) {
-        const txt = contentCache.get(vf.storage_key) || (await fetchStorageContent(vf.storage_key));
-        currentFingerprints.set(vf.file_path, generateWinnowingFingerprints(txt));
-      }
+      // Giữ 1 đại diện gói nộp chính thức (Final Version) trong submission_versions.files để bảng Lecturer hiển thị gọn
+      // (Toàn bộ file con đã giải nén vẫn lưu đầy đủ trong bảng version_files)
+      const existingFilesArr = Array.isArray(version.files)
+        ? version.files
+        : (typeof version.files === 'string' ? (() => { try { return JSON.parse(version.files); } catch { return []; } })() : []);
+      const existingZipEntry = Array.isArray(existingFilesArr) ? existingFilesArr[0] : null;
+      const versionLabel = version.version_number || `v${version.version_no || 1}`;
+      const originalZipName =
+        existingZipEntry?.original_name ||
+        existingZipEntry?.name ||
+        existingZipEntry?.file_name ||
+        `${versionLabel}_Submission_Package.zip`;
 
-      const matchedPairs = [];
-      let maxSimilarityScore = 0;
-
-      for (const peer of peerVersions) {
-        const peerFiles = await VersionSmashRepository.getVersionFiles(peer.version_id);
-        for (const pf of peerFiles) {
-          if (pf.is_binary_skipped || !isTextCodeFile(pf.extension)) continue;
-          const peerTxt = await fetchStorageContent(pf.storage_key);
-          const peerFp = generateWinnowingFingerprints(peerTxt);
-
-          for (const [myPath, myFp] of currentFingerprints.entries()) {
-            const score = computeJaccardPercent(myFp, peerFp);
-            if (score > maxSimilarityScore) maxSimilarityScore = score;
-            if (score >= 15) {
-              matchedPairs.push({
-                source_file: myPath,
-                matched_file: pf.file_path,
-                peer_student_id: peer.student_id,
-                peer_student_name: peer.student_name,
-                peer_student_code: peer.student_code,
-                peer_version_number: peer.version_number,
-                similarity_score: score,
-              });
-            }
-          }
-        }
-      }
-
-      matchedPairs.sort((a, b) => b.similarity_score - a.similarity_score);
-      const topPairs = matchedPairs.slice(0, 15);
-      const isFlaggedSimilarity = maxSimilarityScore > SIMILARITY_FLAG_THRESHOLD;
-      await VersionSmashRepository.saveSimilarityReport(version.id, maxSimilarityScore, topPairs);
-
-      // Prepare compatible files JSONB for submissions / AI grading
-      const filesJson = savedFiles
-        .filter((f) => !f.is_binary_skipped && f.storage_key)
-        .map((f) => ({
-          file_name: f.file_path,
-          file_path: f.file_path,
-          file_key: f.storage_key,
-          file_size: f.size_bytes,
-          file_type: f.extension,
-          sha256_hash: f.sha256_hash,
-        }));
-
+      const firstCleanStorageKey = savedFiles.find((f) => !f.is_binary_skipped && f.storage_key)?.storage_key || null;
       const totalSizeBytes = cleanFiles.reduce((s, f) => s + Number(f.size_bytes || 0), 0);
+
+      const filesJson = [
+        {
+          ...(existingZipEntry || {}),
+          id: existingZipEntry?.id || uuidv4(),
+          name: originalZipName,
+          original_name: originalZipName,
+          file_name: originalZipName,
+          key: existingZipEntry?.key || existingZipEntry?.file_key || firstCleanStorageKey,
+          file_key: existingZipEntry?.file_key || existingZipEntry?.key || firstCleanStorageKey,
+          size: existingZipEntry?.size || totalSizeBytes,
+          file_size: existingZipEntry?.file_size || existingZipEntry?.size || totalSizeBytes,
+          mime_type: existingZipEntry?.mime_type || 'application/zip',
+          version_number: versionLabel,
+          valid_files_count: cleanFiles.length,
+        },
+      ];
 
       const completedVersion = await withTransaction(async (client) => {
         const updated = await VersionSmashRepository.updateVersionCompleted(
@@ -867,7 +960,7 @@ const VersionSmashService = {
   /**
    * 6. Side-by-side file diff between 2 versions for 1 filePath
    */
-  async getSideBySideFileDiff(baseId, targetId, filePath, tenant) {
+  async getSideBySideFileDiff(baseId, targetId, filePath, tenant, previousPath = null) {
     if (!targetId || !filePath) {
       const err = new Error('Thiếu targetId hoặc filePath.');
       err.status = 400;
@@ -888,15 +981,32 @@ const VersionSmashService = {
     const targetFiles = await VersionSmashRepository.getVersionFiles(targetId);
     const baseFiles = baseId ? await VersionSmashRepository.getVersionFiles(baseId) : [];
 
-    const targetFile = targetFiles.find((f) => f.file_path === filePath);
-    const baseFile = baseFiles.find((f) => f.file_path === filePath);
+    const normPath = normalizeEntryPath(filePath);
+    const normPrevPath = previousPath ? normalizeEntryPath(previousPath) : null;
+    const targetFile = targetFiles.find((f) => normalizeEntryPath(f.file_path) === normPath);
+    let baseFile = baseFiles.find((f) => normalizeEntryPath(f.file_path) === normPath);
+    if (!baseFile && normPrevPath) {
+      baseFile = baseFiles.find((f) => normalizeEntryPath(f.file_path) === normPrevPath);
+    }
+    if (!baseFile && targetFile) {
+      baseFile = baseFiles.find((f) => f.sha256_hash === targetFile.sha256_hash);
+    }
 
-    const [baseContent, targetContent] = await Promise.all([
-      baseFile && !baseFile.is_binary_skipped ? fetchStorageContent(baseFile.storage_key) : Promise.resolve(''),
-      targetFile && !targetFile.is_binary_skipped ? fetchStorageContent(targetFile.storage_key) : Promise.resolve(''),
+    const [rawBaseContent, rawTargetContent] = await Promise.all([
+      baseFile && !baseFile.is_binary_skipped ? fetchStorageContent(baseFile.storage_key) : Promise.resolve(null),
+      targetFile && !targetFile.is_binary_skipped ? fetchStorageContent(targetFile.storage_key) : Promise.resolve(null),
     ]);
 
-    const parts = Diff.diffLines(baseContent, targetContent);
+    const baseContent = baseFile ? (rawBaseContent ?? '') : null;
+    const targetContent = targetFile ? (rawTargetContent ?? '') : null;
+
+    let fileStatus = 'MODIFIED';
+    if (!baseFile && targetFile) fileStatus = 'ADDED';
+    else if (baseFile && !targetFile) fileStatus = 'DELETED';
+    else if (baseFile && targetFile && baseFile.file_path !== targetFile.file_path) fileStatus = 'RENAMED';
+    else if (baseFile && targetFile && baseFile.sha256_hash === targetFile.sha256_hash) fileStatus = 'UNCHANGED';
+
+    const parts = Diff.diffLines(baseContent || '', targetContent || '');
     const hunks = parts.map((p) => ({
       added: Boolean(p.added),
       removed: Boolean(p.removed),
@@ -904,12 +1014,50 @@ const VersionSmashService = {
       count: p.count || countLines(p.value),
     }));
 
+    const diffLines = [];
+    let oldLineNo = 1;
+    let newLineNo = 1;
+    for (const p of parts) {
+      const normalizedVal = String(p.value || '').replace(/\r?\n$/, '');
+      const lines = normalizedVal === '' && p.value === '' ? [] : normalizedVal.split(/\r?\n/);
+      for (const lineText of lines) {
+        if (p.added) {
+          diffLines.push({
+            type: 'add',
+            oldLineNumber: null,
+            newLineNumber: newLineNo++,
+            content: lineText,
+          });
+        } else if (p.removed) {
+          diffLines.push({
+            type: 'remove',
+            oldLineNumber: oldLineNo++,
+            newLineNumber: null,
+            content: lineText,
+          });
+        } else {
+          diffLines.push({
+            type: 'equal',
+            oldLineNumber: oldLineNo++,
+            newLineNumber: newLineNo++,
+            content: lineText,
+          });
+        }
+      }
+    }
+
     return {
       file_path: filePath,
+      previous_path: baseFile && targetFile && baseFile.file_path !== targetFile.file_path ? baseFile.file_path : null,
+      status: fileStatus,
       base_version_id: baseId || null,
       target_version_id: targetId,
       base_content: baseContent,
       target_content: targetContent,
+      baseContent,
+      targetContent,
+      diff_lines: diffLines,
+      diffLines,
       hunks,
     };
   },

@@ -203,7 +203,8 @@ const VersionSmashRepository = {
   async getPeerVersionsForSimilarity(assignmentId, excludeStudentId, schoolId, client = pool) {
     const { rows } = await client.query(
       `SELECT sv.id AS version_id, sv.submission_id, sv.student_id, sv.version_number,
-              u.full_name AS student_name, u.student_code
+              COALESCE(u.username, u.email, 'Student') AS student_name,
+              u.email AS student_code
        FROM submission_versions sv
        JOIN users u ON u.id = sv.student_id
        WHERE sv.assignment_id = $1
@@ -262,12 +263,22 @@ const VersionSmashRepository = {
       `UPDATE submission_versions
        SET status = 'FAILED',
            error_message = $2,
+           is_active = FALSE,
+           is_latest = FALSE,
            updated_at = NOW()
        WHERE id = $1
        RETURNING *`,
       [versionId, String(errorMessage || 'Processing failed')]
     );
-    return rows[0];
+    const failedVer = rows[0];
+    if (failedVer) {
+      // Đảm bảo phiên bản COMPLETED gần nhất trước đó vẫn giữ trạng thái Active/Latest
+      const prev = await this.getPreviousCompletedVersion(failedVer.submission_id, failedVer.version_no, client);
+      if (prev) {
+        await this.syncActiveVersionToSubmission(failedVer.submission_id, prev, client);
+      }
+    }
+    return failedVer;
   },
 
   async syncActiveVersionToSubmission(submissionId, versionRecord, client = pool) {

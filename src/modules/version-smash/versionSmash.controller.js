@@ -62,6 +62,7 @@ const VersionSmashController = {
     try {
       const { baseId, targetId } = req.query;
       const result = await VersionSmashService.getVersionDiffOverview(baseId, targetId, req.tenant);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.status(200).json({ success: true, data: result });
     } catch (error) {
       next(error);
@@ -70,8 +71,9 @@ const VersionSmashController = {
 
   async getSideBySideFileDiff(req, res, next) {
     try {
-      const { baseId, targetId, filePath } = req.query;
-      const result = await VersionSmashService.getSideBySideFileDiff(baseId, targetId, filePath, req.tenant);
+      const { baseId, targetId, filePath, previousPath } = req.query;
+      const result = await VersionSmashService.getSideBySideFileDiff(baseId, targetId, filePath, req.tenant, previousPath);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.status(200).json({ success: true, data: result });
     } catch (error) {
       next(error);
