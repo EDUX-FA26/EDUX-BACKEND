@@ -88,7 +88,21 @@ function initializeSocket(server) {
         WHERE sm.school_id = $1
           AND sm.user_id = $2
           AND sm.status = 'active'
-          AND s.status = 'active'
+          AND (to_jsonb(s)->>'deleted_at') IS NULL
+          AND (
+            (sm.role = 'school_admin' AND (to_jsonb(s)->>'fpt_approved_at') IS NOT NULL
+              AND s.status IN ('active', 'pending_setup', 'suspended'))
+            OR (
+              s.status = 'active' AND (
+                NOT COALESCE((to_jsonb(s)->>'requires_service_activation')::boolean, FALSE)
+                OR (s.setup_completed AND EXISTS (
+                  SELECT 1 FROM public.school_subscriptions sub
+                  WHERE sub.school_id = s.id AND sub.status = 'active' AND sub.start_date <= now()
+                    AND sub.end_date > now() AND (to_jsonb(sub)->>'terms_acceptance_id') IS NOT NULL
+                ))
+              )
+            )
+          )
         `,
           [schoolId, userId]
         );

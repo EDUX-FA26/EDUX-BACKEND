@@ -261,7 +261,7 @@ async function completeActivation({ rawToken, password }) {
       throw error("ACTIVATION_LINK_EXPIRED", 410);
     }
     await client.query(
-      `UPDATE public.users SET password_hash = $2::text, updated_at = NOW() WHERE id = $1`,
+      `UPDATE public.users SET password_hash = $2::text, must_change_password = FALSE, updated_at = NOW() WHERE id = $1`,
       [registration.admin_user_id, passwordHash]
     );
     await client.query(

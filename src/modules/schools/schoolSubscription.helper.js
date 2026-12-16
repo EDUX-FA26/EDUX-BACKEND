@@ -26,14 +26,20 @@ async function getSchoolSubscriptionUsage(dbClient, schoolId) {
       sub.start_date AS subscription_start,
       sub.end_date AS subscription_end,
       sub.price_snapshot,
+      sub.terms_acceptance_id,
+      terms.version AS terms_version,
+      terms.content AS terms_content,
       sp.name AS plan_name,
       sp.description AS plan_description,
       sp.price_monthly,
       sp.price_yearly,
-      sp.student_limit,
+      CASE WHEN sub.terms_acceptance_id IS NOT NULL THEN sub.student_limit_snapshot
+           ELSE COALESCE(sub.student_limit_snapshot, sp.student_limit) END AS student_limit,
       sp.features
     FROM public.school_subscriptions sub
     JOIN public.subscription_plans sp ON sp.id = sub.plan_id
+    LEFT JOIN public.service_terms_acceptances acceptance ON acceptance.id = sub.terms_acceptance_id
+    LEFT JOIN public.plan_terms terms ON terms.id = acceptance.terms_id
     WHERE sub.school_id = $1
     ORDER BY (sub.status = 'active') DESC, sub.created_at DESC
     LIMIT 1
@@ -72,7 +78,7 @@ async function getSchoolSubscriptionUsage(dbClient, schoolId) {
     sub && (
       sub.subscription_status === "expired" ||
       sub.subscription_status === "cancelled" ||
-      (sub.end_date && new Date(sub.end_date).getTime() <= Date.now())
+      (sub.subscription_end && new Date(sub.subscription_end).getTime() <= Date.now())
     )
   );
 
@@ -94,6 +100,8 @@ async function getSchoolSubscriptionUsage(dbClient, schoolId) {
     subscription_start: sub?.subscription_start || null,
     subscription_end: sub?.subscription_end || null,
     price_snapshot: sub?.price_snapshot ?? null,
+    terms_version: sub?.terms_version ?? null,
+    terms_content: sub?.terms_content ?? null,
     features: sub?.features || [],
     student_limit: studentLimit,
     active_students: activeStudents,

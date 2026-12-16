@@ -30,6 +30,7 @@ test('school context rejects missing identity, missing selection, and non-member
   app.get('/', (req, res) => res.json({ tenant: req.tenant }));
 
   try {
+    pool.query = async () => ({ rows: [], rowCount: 0 });
     const unauthenticated = await request(app).get('/');
     assert.equal(unauthenticated.status, 401);
 
@@ -38,7 +39,6 @@ test('school context rejects missing identity, missing selection, and non-member
       .set('X-Test-User', userId);
     assert.equal(missingSchool.status, 400);
 
-    pool.query = async () => ({ rows: [], rowCount: 0 });
     const notMember = await request(app)
       .get('/')
       .set('X-Test-User', userId)
@@ -53,6 +53,10 @@ test('school context rejects missing identity, missing selection, and non-member
         school_code: 'DEMO',
         school_name: 'Demo',
         school_slug: 'demo',
+        school_status: 'active',
+        setup_completed: true,
+        approved_campus: false,
+        requires_activation: false,
       }],
       rowCount: 1,
     });
@@ -68,6 +72,11 @@ test('school context rejects missing identity, missing selection, and non-member
       schoolCode: 'DEMO',
       schoolName: 'Demo',
       schoolSlug: 'demo',
+      schoolStatus: 'active',
+      setupCompleted: true,
+      approvedCampus: false,
+      requiresActivation: false,
+      academicAccess: true,
     });
   } finally {
     pool.query = originalQuery;
@@ -245,6 +254,7 @@ test('adding a class member requires an active student membership and prevents d
 
 test('school broadcasts target active memberships and persist the school scope', async () => {
   const originalFind = adminRepository.findUserIdsBySchoolTarget;
+  const originalFindEmailRecipients = adminRepository.findEmailRecipientsBySchoolTarget;
   const originalBulkCreate = notificationsRepository.bulkCreate;
   let receivedNotifications;
 
@@ -254,6 +264,7 @@ test('school broadcasts target active memberships and persist the school scope',
       assert.equal(target, 'student');
       return [studentId];
     };
+    adminRepository.findEmailRecipientsBySchoolTarget = async () => [];
     notificationsRepository.bulkCreate = async notifications => {
       receivedNotifications = notifications;
       return [];
@@ -283,6 +294,7 @@ test('school broadcasts target active memberships and persist the school scope',
     );
   } finally {
     adminRepository.findUserIdsBySchoolTarget = originalFind;
+    adminRepository.findEmailRecipientsBySchoolTarget = originalFindEmailRecipients;
     notificationsRepository.bulkCreate = originalBulkCreate;
   }
 });
@@ -314,7 +326,7 @@ test('a legacy admin role alone cannot access the platform broadcast endpoint', 
   }
 });
 
-test('notification reads include only the selected school scope', async () => {
+test('notification reads include the selected school and platform scopes for the user', async () => {
   const originalQuery = pool.query;
   const statements = [];
 
@@ -336,7 +348,8 @@ test('notification reads include only the selected school scope', async () => {
 
     assert.equal(statements.length, 2);
     for (const statement of statements) {
-      assert.match(statement.sql, /notification_scope = 'school' AND school_id = \$2/);
+      assert.match(statement.sql, /notification_scope = 'school'\s+AND school_id = \$2/);
+      assert.match(statement.sql, /notification_scope = 'platform'\s+AND school_id IS NULL/);
       assert.deepEqual(statement.params.slice(0, 2), [userId, schoolId]);
     }
   } finally {
