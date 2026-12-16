@@ -45,6 +45,7 @@ const forumRoutes = require("./modules/forum/forum.routes");
 const publicRegistrationRoutes = require("./modules/public-registration/publicRegistration.routes");
 const paymentRoutes = require("./modules/payments/payments.routes");
 const versionSmashRoutes = require("./modules/version-smash/versionSmash.routes");
+const rubricRoutes = require("./modules/rubrics/rubric.routes");
 
 
 // =========================
@@ -149,6 +150,7 @@ app.use("/api/search", searchRoutes);
 // Module 9 - Submissions
 app.use("/api/submissions", submissionsRoutes);
 app.use("/api/versions", versionSmashRoutes);
+app.use("/api/rubrics", rubricRoutes);
 
 // Learning Activity & Learning Streak
 app.use("/api/learning", learningRoutes);

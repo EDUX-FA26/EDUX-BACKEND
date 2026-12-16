@@ -335,11 +335,14 @@ function filterAndRescaleRubricsForNonAi(rubrics) {
  */
 function buildDynamicGradingSystemInstruction(activeRubrics, aiDeclarationRequired = true, noAiUsed = false, rubricAuditStats = null) {
   const criteriaLines = activeRubrics
-    .map(
-      (r) =>
-        `${r.index}. ${r.criteria_name || r.criterion_name || r.criterion_key} (key: "${r.criterion_key}"): Trọng số ${r.weight_percent}% (Tối đa ${r.max_score.toFixed(1)} điểm)`
-    )
+    .map((r) => {
+      const base = `${r.index}. ${r.criteria_name || r.criterion_name || r.criterion_key} (key: "${r.criterion_key}"): Trọng số ${r.weight_percent}% (Tối đa ${r.max_score.toFixed(1)} điểm)`;
+      return r.description ? `${base}\n   - Tiêu chuẩn đánh giá: ${r.description}` : base;
+    })
     .join('\n');
+
+  const seContextGroundingRule =
+    '- QUY TẮC SE/IT CONTEXT GROUNDING: Với các tiêu chí động do Giảng viên thiết lập chỉ có tên gọi mà không có mô tả chi tiết, hãy tự suy diễn tiêu chuẩn kỹ thuật chuyên ngành SE/IT dựa trực tiếp trên Đề bài (Assignment Description) và đối chiếu bằng chứng trong mã nguồn thực tế cùng AI Audit Log.';
 
   if (noAiUsed || (aiDeclarationRequired && rubricAuditStats && rubricAuditStats.declaredAiCount === 0)) {
     return `Bạn là Trợ lý AI thẩm định và chấm điểm chuyên môn cho bài tập lập trình SE/IT.
@@ -382,6 +385,7 @@ BỐI CẢNH & NGUYÊN TẮC BẮT BUỘC (QUAN TRỌNG NHẤT):
 - Điểm chấm cho từng tiêu chí ("awarded_score") BẮT BUỘC nằm trong khoảng từ 0.0 đến đúng trần điểm tối đa ("max_score") quy định của tiêu chí đó.
 - Nhận xét ("comment") phải tập trung 100% vào kỹ thuật lập trình: thuật toán, cấu trúc dữ liệu, kiến trúc phần mềm, xử lý lỗi/ngoại lệ, kiểm thử biên và tuân thủ yêu cầu đề bài. TUYỆT ĐỐI KHÔNG chứa từ khóa AI Audit Log, nhật ký AI hay liêm chính AI.
 - Chấm sát thực tế yêu cầu đề bài: Nếu code chạy đúng khung sườn logic chính nhưng còn thiếu tối ưu nhỏ, trừ điểm hợp lý (0.3 - 0.8đ trên tiêu chí liên quan), không đánh trượt vô lý.
+${seContextGroundingRule}
 
 DANH SÁCH TIÊU CHÍ VÀ TRỌNG SỐ CHUYÊN MÔN HIỆN HÀNH (Tổng thang điểm: 10.0):
 ${criteriaLines}
@@ -401,6 +405,7 @@ QUY TẮC BẮT BUỘC VỀ RUBRIC:
 - TUYỆT ĐỐI KHÔNG đánh giá, không trừ điểm hay đề cập đến bất kỳ tiêu chí nào nằm ngoài danh sách này (các tiêu chí đã bị giảng viên tắt/uncheck).
 - Điểm chấm cho từng tiêu chí ("awarded_score") BẮT BUỘC nằm trong khoảng từ 0.0 đến đúng trần điểm tối đa ("max_score") quy định của tiêu chí đó.
 - Chấm sát thực tế yêu cầu đề bài: Nếu code chạy đúng khung sườn logic chính nhưng còn thiếu tối ưu nhỏ, trừ điểm hợp lý (0.3 - 0.8đ trên tiêu chí liên quan), không đánh trượt vô lý.
+${seContextGroundingRule}
 
 QUY TẮC NGHIỆP VỤ ĐỐI VỚI TIÊU CHÍ TỰ THỰC HIỆN THỦ CÔNG ("SELF_WRITTEN_NO_AI"):${coverageContext}
 1. KHÔNG PHẠT LỖI "KHAI BÁO THIẾU": Tuyệt đối KHÔNG coi các tiêu chí có trạng thái "SELF_WRITTEN_NO_AI" (để mặc định Not Declared / không dùng AI) là "thiếu khai báo", "bỏ sót" hay "khai báo đối phó". Việc sinh viên chỉ dùng AI ở một số tiêu chí (1–3 tiêu chí) và tự thực hiện thủ công các tiêu chí còn lại là HOÀN TOÀN HỢP LỆ và được khuyến khích.
@@ -413,7 +418,7 @@ DANH SÁCH TIÊU CHÍ VÀ TRỌNG SỐ HIỆN HÀNH (Tổng thang điểm: 10.0)
 ${criteriaLines}
 
 NHIỆM VỤ:
-Đọc phần bài nộp mã nguồn và dữ liệu chuẩn hóa 5 tiêu chí khai báo AI Audit Log (phân biệt rõ "DECLARED_AI_USAGE" và "SELF_WRITTEN_NO_AI") của sinh viên, chấm điểm công bằng từng tiêu chí active trên đúng trần điểm trọng số quy định, và viết "overall_verdict" tập trung đúng trọng tâm vào các tiêu chí có sử dụng AI đồng thời ghi nhận các tiêu chí tự thực hiện thủ công.`;
+Đọc phần bài nộp mã nguồn và dữ liệu chuẩn hóa các tiêu chí khai báo AI Audit Log (phân biệt rõ "DECLARED_AI_USAGE" và "SELF_WRITTEN_NO_AI") của sinh viên, chấm điểm công bằng từng tiêu chí active trên đúng trần điểm trọng số quy định, và viết "overall_verdict" tập trung đúng trọng tâm vào các tiêu chí có sử dụng AI đồng thời ghi nhận các tiêu chí tự thực hiện thủ công.`;
 }
 
 /**
@@ -686,6 +691,7 @@ async function evaluateRubricAuditOnlyWithGemini({ assignmentInfo, sourceCode, g
       index: idx + 1,
       criterion_key: c.criterion_key,
       criteria_name: c.criterion_name || c.criteria_name || mapInfo.defaultName,
+      description: c.description || c.evaluation_guide || '',
       weight_percent: weight,
       max_score: max_score,
       altKey: mapInfo.altKey,
@@ -722,7 +728,7 @@ Môn học hiện chưa cấu hình danh sách chủ đề chuẩn (Canonical To
 Bạn hãy thẩm định bài nộp thuộc chuyên ngành Kỹ thuật Phần mềm (SE) / CNTT (IT) dưới đây.
 SINH VIÊN ĐÃ CAM KẾT TỰ THỰC HIỆN 100% BÀI LÀM MÀ KHÔNG SỬ DỤNG CÔNG CỤ AI (ZERO-AI / NO AI USED).
 Sinh viên khai báo tự thực hiện 100% bài tập này mà không sử dụng công cụ AI. Không có nhật ký tương tác AI để đánh giá quá trình prompt.
-Hãy tập trung phân tích trực tiếp nội dung bài nộp (OrderService.java / nội dung bài làm) đối chiếu với yêu cầu đề bài (tính đúng đắn kỹ thuật, cấu trúc OOP, xử lý ngoại lệ, mức độ hoàn thiện) để đề xuất điểm số công bằng trên thang 10. Đồng thời lưu ý giảng viên nên kết hợp hỏi đáp trực tiếp (Q&A / Viva) với sinh viên để xác thực mức độ hiểu bài và tự chủ kiến thức trước khi chốt điểm chính thức.
+Hãy tập trung phân tích trực tiếp nội dung bài nộp (mã nguồn / nội dung bài làm) đối chiếu với yêu cầu đề bài (tính đúng đắn kỹ thuật, cấu trúc OOP, xử lý ngoại lệ, mức độ hoàn thiện) để đề xuất điểm số công bằng trên thang 10. Đồng thời lưu ý giảng viên nên kết hợp hỏi đáp trực tiếp (Q&A / Viva) với sinh viên để xác thực mức độ hiểu bài và tự chủ kiến thức trước khi chốt điểm chính thức.
 ${noAiNote ? `Ghi chú phương pháp / tiến trình tự thực hiện của sinh viên: "${noAiNote}".` : "Sinh viên tự nghiên cứu và phát triển mã nguồn 100%."}
 
 --- DANH SÁCH TIÊU CHÍ RUBRIC CHUYÊN MÔN (${finalActiveRubrics.length} TIÊU CHÍ ACTIVE - TỔNG 10.0 ĐIỂM) ---
@@ -836,6 +842,7 @@ ${topicsInstruction}
           properties: {
             criterion_key: {
               type: Type.STRING,
+              enum: finalActiveRubrics.map((c) => c.criterion_key),
               description: `Mã định danh tiêu chí trong số: ${finalActiveRubrics.map(c => c.criterion_key).join(', ')}`
             },
             criteria: { type: Type.STRING },
@@ -1694,6 +1701,7 @@ function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '
       index: idx + 1,
       criterion_key: c.criterion_key,
       criteria_name: c.criterion_name || c.criteria_name || mapInfo.defaultName,
+      description: c.description || c.evaluation_guide || '',
       weight_percent: weight,
       max_score: max_score,
       altKey: mapInfo.altKey,
@@ -1704,18 +1712,9 @@ function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '
 
   const rawBreakdown = finalActiveRubrics.map((r) => {
     const score = Number((r.max_score * r.ratio).toFixed(1));
-    let reason = `Đánh giá chuyên môn đạt yêu cầu đối với tiêu chí ${r.criteria_name}.`;
-    if (r.altKey === 'algorithmic') {
-      reason = 'Có lỗi sai thứ tự tính toán: code đang nhân VAT 10% TRƯỚC khi trừ giảm giá discount (subtotal * 1.10 - discount); thứ tự chuẩn phải là trừ discount trước rồi mới tính VAT. Ngoài ra chưa kiểm tra discount vượt quá subtotal.';
-    } else if (r.altKey === 'reflection') {
-      reason = 'Chưa kiểm soát các trường hợp biên: chưa validate số lượng mặt hàng âm (quantity <= 0), chưa kiểm tra danh sách items rỗng/null, và chưa kiểm tra discount âm.';
-    } else if (r.altKey === 'pattern') {
-      reason = 'Áp dụng tốt Spring Service/Repository, Transactional rollback và kỹ thuật Map lookup để phòng tránh lỗi N+1 Query.';
-    } else if (r.altKey === 'decomposition') {
-      reason = 'Mã nguồn đã phân chia luồng xử lý đơn hàng tương đối rõ ràng qua các bước kiểm tra tồn kho, trừ kho và tính tiền.';
-    } else if (r.altKey === 'abstraction') {
-      reason = 'Mô hình hóa dữ liệu tách biệt DTO Request/Response và Entity; che giấu cấu trúc chi tiết bên trong.';
-    }
+    const reason = r.description
+      ? `Đánh giá chuyên môn cho tiêu chí ${r.criteria_name} (tham chiếu tiêu chuẩn: ${r.description}): mã nguồn đáp ứng cơ bản yêu cầu đề bài, cần rà soát thêm các ca biên.`
+      : `Đánh giá chuyên môn đạt yêu cầu cơ bản đối với tiêu chí ${r.criteria_name}; cần kiểm chứng thêm tính đầy đủ của xử lý ngoại lệ và tối ưu hóa kiến trúc.`;
 
     return {
       criterion_key: r.criterion_key,
@@ -1791,30 +1790,30 @@ function generatePedagogicalFallbackResult({ assignmentInfo = '', sourceCode = '
       : [
         {
           id: 1,
-          rubric_criterion: 'PATTERN_RECOGNITION',
-          target_file: 'OrderService.java',
-          target_code_snippet: 'List<Product> products = productRepo.findAllByIdIn(pIds);',
-          question: 'Tại sao bạn lại sử dụng phương thức findAllByIdIn kết hợp với Map thay vì gọi findById trong vòng lặp for?',
-          expected_answer_criteria: 'Sinh viên giải thích được vấn đề N+1 query: nếu gọi findById trong vòng lặp thì có N câu lệnh SELECT, dùng findAllByIdIn chỉ tốn 1 câu query duy nhất.',
-          expected_answer_key: 'Sinh viên giải thích được vấn đề N+1 query: nếu gọi findById trong vòng lặp thì có N câu lệnh SELECT, dùng findAllByIdIn chỉ tốn 1 câu query duy nhất.'
+          rubric_criterion: finalActiveRubrics[0]?.criterion_key || 'DECOMPOSITION',
+          target_file: 'MainModule',
+          target_code_snippet: '// Luồng xử lý chính và phân tách trách nhiệm các module',
+          question: 'Hãy giải thích cấu trúc kiến trúc và cách bạn phân rã bài toán thành các module/hàm độc lập. Vì sao bạn lựa chọn thiết kế này?',
+          expected_answer_criteria: 'Sinh viên trình bày rõ luồng dữ liệu, ranh giới trách nhiệm giữa các thành phần và lý do lựa chọn thiết kế/mẫu kiến trúc phù hợp.',
+          expected_answer_key: 'Sinh viên trình bày rõ luồng dữ liệu, ranh giới trách nhiệm giữa các thành phần và lý do lựa chọn thiết kế/mẫu kiến trúc phù hợp.'
         },
         {
           id: 2,
-          rubric_criterion: 'ALGORITHMIC_THINKING',
-          target_file: 'OrderService.java',
-          target_code_snippet: 'BigDecimal total = subtotal.multiply(BigDecimal.valueOf(1.10)).subtract(request.getDiscount());',
-          question: 'Trong dòng tính tổng tiền total, thứ tự áp dụng thuế VAT 10% và giảm giá discount của bạn có điểm gì bất hợp lý so với quy trình bán hàng thực tế?',
-          expected_answer_criteria: 'Sinh viên nhận ra lỗi: công thức hiện tại đang tính thuế trên giá gốc rồi mới trừ discount, trong khi thông lệ tài chính phải trừ discount trước rồi mới áp thuế VAT trên giá sau giảm giá.',
-          expected_answer_key: 'Sinh viên nhận ra lỗi: công thức hiện tại đang tính thuế trên giá gốc rồi mới trừ discount, trong khi thông lệ tài chính phải trừ discount trước rồi mới áp thuế VAT trên giá sau giảm giá.'
+          rubric_criterion: finalActiveRubrics[1]?.criterion_key || 'ALGORITHMIC_THINKING',
+          target_file: 'CoreLogic',
+          target_code_snippet: '// Thuật toán và xử lý dữ liệu nghiệp vụ trọng tâm',
+          question: 'Hãy phân tích độ phức tạp và tính đúng đắn của thuật toán / luồng xử lý chính trong bài làm của bạn.',
+          expected_answer_criteria: 'Sinh viên giải thích được từng bước thuật toán, cấu trúc dữ liệu sử dụng và đánh giá hiệu năng xử lý.',
+          expected_answer_key: 'Sinh viên giải thích được từng bước thuật toán, cấu trúc dữ liệu sử dụng và đánh giá hiệu năng xử lý.'
         },
         {
           id: 3,
-          rubric_criterion: 'REFLECTION',
-          target_file: 'OrderService.java',
-          target_code_snippet: 'if (p.getStock() < item.getQuantity()) throw new OutOfStockException();',
-          question: 'Ngoài việc kiểm tra tồn kho p.getStock() < item.getQuantity(), bạn cần bổ sung thêm những validation biên nào cho request.getItems() và discount?',
-          expected_answer_criteria: 'Cần kiểm tra item.getQuantity() <= 0, discount < 0, discount > subtotal, và danh sách items null/rỗng.',
-          expected_answer_key: 'Cần kiểm tra item.getQuantity() <= 0, discount < 0, discount > subtotal, và danh sách items null/rỗng.'
+          rubric_criterion: finalActiveRubrics[finalActiveRubrics.length - 1]?.criterion_key || 'REFLECTION',
+          target_file: 'ValidationHandler',
+          target_code_snippet: '// Kiểm tra đầu vào và xử lý ngoại lệ (Edge Cases)',
+          question: 'Mã nguồn của bạn đã xử lý các trường hợp ngoại lệ (null, rỗng, dữ liệu không hợp lệ) và các ca biên (edge cases) như thế nào?',
+          expected_answer_criteria: 'Sinh viên chỉ ra đúng vị trí kiểm tra điều kiện biên, cơ chế bắt ngoại lệ và cách đảm bảo tính ổn định của chương trình.',
+          expected_answer_key: 'Sinh viên chỉ ra đúng vị trí kiểm tra điều kiện biên, cơ chế bắt ngoại lệ và cách đảm bảo tính ổn định của chương trình.'
         }
       ],
     course_topics: courseTopics || [],
