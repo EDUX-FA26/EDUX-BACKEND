@@ -9,6 +9,7 @@ const { v4: uuidv4 } = require('uuid');
 const { normalizeAuditData } = require('../../utils/aiAuditHelper');
 const { preSubmissionSanityCheckWithGemini } = require('../../config/gemini.config');
 const { decodeUtf8Filename, sanitizeStorageFilename, formatContentDisposition, getMimeType } = require('../../utils/file.util');
+const VersionSmashService = require('../version-smash/versionSmash.service');
 
 const TEXT_CODE_EXTENSIONS = new Set([
   'java', 'py', 'js', 'jsx', 'ts', 'tsx', 'c', 'cpp', 'cs', 'go', 'rs', 'php', 'rb',
@@ -504,6 +505,19 @@ const SubmissionService = {
       }
 
       await client.query('COMMIT');
+
+      // Kích hoạt Version Smash snapshot ngầm khi sinh viên nộp/cập nhật bài thành công
+      try {
+        await VersionSmashService.createSnapshotFromSubmission({
+          submission: result.submission,
+          version: result.version,
+          uploadedFiles,
+          releaseNote: body.release_note || body.releaseNote || '',
+        });
+      } catch (vsErr) {
+        console.warn('[VersionSmash] Snapshot creation warning (non-blocking):', vsErr.message);
+      }
+
       return result;
     } catch (error) {
       await client.query('ROLLBACK');
