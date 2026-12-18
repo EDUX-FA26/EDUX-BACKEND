@@ -5,9 +5,9 @@ const os = require('os');
 const crypto = require('crypto');
 const AdmZip = require('adm-zip');
 const Diff = require('diff');
-const { PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const { PutObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { v4: uuidv4 } = require('uuid');
-const { s3, S3_BUCKET } = require('../../config/seaweed.config');
+const { s3, S3_BUCKET, normalizeStorageKey, buildSeaweedObjectUrl } = require('../../config/seaweed.config');
 const { pool, withTransaction } = require('../../config/db.config');
 const VersionSmashRepository = require('./versionSmash.repository');
 
@@ -120,12 +120,23 @@ function decodeUtf8Text(bufOrStr) {
 }
 
 async function fetchStorageContent(storageKey, { throwOnError = false, context = {} } = {}) {
-  if (!storageKey) {
+  const normalizedKey = normalizeStorageKey(storageKey, S3_BUCKET);
+  const objectUrl = normalizedKey ? buildSeaweedObjectUrl(normalizedKey, S3_BUCKET) : null;
+
+  if (!normalizedKey) {
     if (throwOnError) {
-      const missingErr = new Error('Thiếu storage_key của file trong cơ sở dữ liệu.');
+      const missingErr = new Error(
+        `Thiếu storage_key cho file "${context.filePath || 'unknown'}" (version_id: ${context.versionId || 'N/A'}).`
+      );
       missingErr.status = 404;
       missingErr.code = 'STORAGE_KEY_MISSING';
-      missingErr.details = { storage_key: null, ...context };
+      missingErr.details = {
+        version_id: context.versionId || null,
+        file_path: context.filePath || null,
+        bucket: S3_BUCKET || null,
+        storage_key: null,
+        side: context.side || null,
+      };
       console.error('[VersionSmash][Diff] Missing storage_key:', missingErr.details);
       throw missingErr;
     }
@@ -133,13 +144,24 @@ async function fetchStorageContent(storageKey, { throwOnError = false, context =
   }
 
   try {
-    const resp = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: storageKey }));
+    const resp = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: normalizedKey }));
     const httpStatus = resp?.$metadata?.httpStatusCode || 200;
     if (!resp || !resp.Body) {
-      const emptyBodyErr = new Error(`SeaweedFS trả về body rỗng cho storage_key: ${storageKey}`);
+      const emptyBodyErr = new Error(
+        `SeaweedFS trả về body rỗng cho file "${context.filePath || normalizedKey}" (version_id: ${context.versionId || 'N/A'}).`
+      );
       emptyBodyErr.status = 502;
       emptyBodyErr.code = 'SEAWEEDFS_EMPTY_BODY';
-      emptyBodyErr.details = { storage_key: storageKey, bucket: S3_BUCKET, httpStatus, ...context };
+      emptyBodyErr.details = {
+        version_id: context.versionId || null,
+        file_path: context.filePath || null,
+        bucket: S3_BUCKET || null,
+        storage_key: normalizedKey,
+        url: objectUrl,
+        command: 'GetObjectCommand',
+        httpStatus,
+        side: context.side || null,
+      };
       console.error('[VersionSmash][Diff] SeaweedFS empty body:', emptyBodyErr.details);
       if (throwOnError) throw emptyBodyErr;
       return '';
@@ -148,11 +170,15 @@ async function fetchStorageContent(storageKey, { throwOnError = false, context =
     const decoded = decodeUtf8Text(buf);
     if (throwOnError) {
       console.info('[VersionSmash][Diff] SeaweedFS GetObject OK:', {
-        storage_key: storageKey,
-        bucket: S3_BUCKET,
+        version_id: context.versionId || null,
+        file_path: context.filePath || null,
+        bucket: S3_BUCKET || null,
+        storage_key: normalizedKey,
+        url: objectUrl,
+        command: 'GetObjectCommand',
         httpStatus,
         bytes: buf.length,
-        ...context,
+        side: context.side || null,
       });
     }
     return decoded;
@@ -163,22 +189,36 @@ async function fetchStorageContent(storageKey, { throwOnError = false, context =
     const httpStatus = err?.$metadata?.httpStatusCode || err?.statusCode || err?.status || 502;
     const errCode = err?.Code || err?.code || err?.name || 'SEAWEEDFS_FETCH_FAILED';
     console.error('[VersionSmash][Diff] SeaweedFS GetObject FAILED:', {
-      storage_key: storageKey,
-      bucket: S3_BUCKET,
+      version_id: context.versionId || null,
+      file_path: context.filePath || null,
+      bucket: S3_BUCKET || null,
+      raw_storage_key: storageKey || null,
+      storage_key: normalizedKey,
+      url: objectUrl,
+      command: 'GetObjectCommand',
       httpStatus,
       code: errCode,
       message: err?.message,
-      ...context,
+      side: context.side || null,
     });
     if (throwOnError) {
-      const wrapped = new Error(`Không thể đọc nội dung file từ SeaweedFS (${errCode}, HTTP ${httpStatus}).`);
-      wrapped.status = httpStatus === 404 || errCode === 'NoSuchKey' ? 404 : 502;
-      wrapped.code = errCode === 'NoSuchKey' ? 'STORAGE_OBJECT_NOT_FOUND' : 'SEAWEEDFS_FETCH_FAILED';
+      const wrapped = new Error(
+        `Không thể đọc file "${context.filePath || normalizedKey}" (version_id: ${context.versionId || 'N/A'}) từ SeaweedFS (${errCode}, HTTP ${httpStatus}).`
+      );
+      wrapped.status = httpStatus === 404 || errCode === 'NoSuchKey' || errCode === 'NotFound' ? 404 : 502;
+      wrapped.code =
+        errCode === 'NoSuchKey' || errCode === 'NotFound' || httpStatus === 404
+          ? 'STORAGE_OBJECT_NOT_FOUND'
+          : 'SEAWEEDFS_FETCH_FAILED';
       wrapped.details = {
-        storage_key: storageKey,
+        version_id: context.versionId || null,
+        file_path: context.filePath || null,
+        bucket: S3_BUCKET || null,
+        storage_key: normalizedKey,
+        url: objectUrl,
         httpStatus,
         upstreamCode: errCode,
-        ...context,
+        side: context.side || null,
       };
       throw wrapped;
     }
@@ -187,14 +227,27 @@ async function fetchStorageContent(storageKey, { throwOnError = false, context =
 }
 
 async function uploadBufferToStorage(storageKey, buffer, contentType = 'text/plain') {
+  const normalizedKey = normalizeStorageKey(storageKey, S3_BUCKET);
   await s3.send(
     new PutObjectCommand({
       Bucket: S3_BUCKET,
-      Key: storageKey,
+      Key: normalizedKey,
       Body: buffer,
       ContentType: contentType,
     })
   );
+  return normalizedKey;
+}
+
+async function storageObjectExists(storageKey) {
+  const normalizedKey = normalizeStorageKey(storageKey, S3_BUCKET);
+  if (!normalizedKey) return false;
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: S3_BUCKET, Key: normalizedKey }));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -485,7 +538,7 @@ const VersionSmashService = {
           ? (Array.isArray(prevVersionCheck.files) ? prevVersionCheck.files : (() => { try { return JSON.parse(prevVersionCheck.files || '[]'); } catch { return []; } })())
           : [];
         const prevZipKey = prevRawFiles[0]?.key || prevRawFiles[0]?.file_key || null;
-        const currentZipKey = draftZipMeta.key || draftZipMeta.file_key;
+        const currentZipKey = normalizeStorageKey(draftZipMeta.key || draftZipMeta.file_key, S3_BUCKET);
 
         // Tải .zip từ SeaweedFS để giải nén nếu chưa có bản trích xuất hoặc key .zip mới khác bản trước
         if (!prevHasExtractedFiles || (currentZipKey && currentZipKey !== prevZipKey)) {
@@ -539,7 +592,7 @@ const VersionSmashService = {
         extension: f.extension,
         sha256_hash: f.sha256_hash,
         size_bytes: f.size_bytes,
-        storage_key: f.storage_key,
+        storage_key: normalizeStorageKey(f.storage_key, S3_BUCKET),
         is_binary_skipped: f.is_binary_skipped,
       }));
     } else {
@@ -557,7 +610,7 @@ const VersionSmashService = {
           extension: ext,
           sha256_hash: rf.sha256_hash || computeSha256(Buffer.from(`${rf.key || rf.file_key || fName}`)),
           size_bytes: Number(rf.file_size || rf.size || 0),
-          storage_key: rf.file_key || rf.key || null,
+          storage_key: normalizeStorageKey(rf.file_key || rf.key, S3_BUCKET),
           is_binary_skipped: false,
         });
       }
@@ -820,11 +873,16 @@ const VersionSmashService = {
         await fsp.mkdir(path.dirname(resolvedTarget), { recursive: true });
         await fsp.writeFile(resolvedTarget, data);
 
-        // SHA-256 Deduplication
-        let storageKey = await VersionSmashRepository.findStorageKeyByHash(sha256Hash);
-        if (!storageKey) {
+        // SHA-256 Deduplication (xác minh object thực sự tồn tại trên SeaweedFS hiện tại)
+        const existingKey = await VersionSmashRepository.findStorageKeyByHash(sha256Hash);
+        let storageKey = normalizeStorageKey(existingKey, S3_BUCKET);
+        const existsInStorage = storageKey ? await storageObjectExists(storageKey) : false;
+        if (!storageKey || !existsInStorage) {
           const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-          storageKey = `version-smash/${version.school_id}/${version.assignment_id}/${sha256Hash}_${safeName}`;
+          storageKey = normalizeStorageKey(
+            `version-smash/${version.school_id}/${version.assignment_id}/${sha256Hash}_${safeName}`,
+            S3_BUCKET
+          );
           await uploadBufferToStorage(storageKey, data, isTextCodeFile(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
         }
 
