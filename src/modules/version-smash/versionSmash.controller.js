@@ -76,6 +76,14 @@ const VersionSmashController = {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.status(200).json({ success: true, data: result });
     } catch (error) {
+      console.error('[VersionSmashController] getSideBySideFileDiff error:', {
+        baseId: req.query?.baseId || null,
+        targetId: req.query?.targetId || null,
+        filePath: req.query?.filePath || null,
+        status: error?.status || 500,
+        code: error?.code || 'INTERNAL_ERROR',
+        message: error?.message,
+      });
       next(error);
     }
   },

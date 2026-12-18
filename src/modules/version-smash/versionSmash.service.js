@@ -119,14 +119,69 @@ function decodeUtf8Text(bufOrStr) {
   return text.replace(/^\uFEFF/, '');
 }
 
-async function fetchStorageContent(storageKey) {
-  if (!storageKey) return '';
+async function fetchStorageContent(storageKey, { throwOnError = false, context = {} } = {}) {
+  if (!storageKey) {
+    if (throwOnError) {
+      const missingErr = new Error('Thiếu storage_key của file trong cơ sở dữ liệu.');
+      missingErr.status = 404;
+      missingErr.code = 'STORAGE_KEY_MISSING';
+      missingErr.details = { storage_key: null, ...context };
+      console.error('[VersionSmash][Diff] Missing storage_key:', missingErr.details);
+      throw missingErr;
+    }
+    return '';
+  }
+
   try {
     const resp = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: storageKey }));
+    const httpStatus = resp?.$metadata?.httpStatusCode || 200;
+    if (!resp || !resp.Body) {
+      const emptyBodyErr = new Error(`SeaweedFS trả về body rỗng cho storage_key: ${storageKey}`);
+      emptyBodyErr.status = 502;
+      emptyBodyErr.code = 'SEAWEEDFS_EMPTY_BODY';
+      emptyBodyErr.details = { storage_key: storageKey, bucket: S3_BUCKET, httpStatus, ...context };
+      console.error('[VersionSmash][Diff] SeaweedFS empty body:', emptyBodyErr.details);
+      if (throwOnError) throw emptyBodyErr;
+      return '';
+    }
     const buf = await streamToBuffer(resp.Body);
-    return decodeUtf8Text(buf);
+    const decoded = decodeUtf8Text(buf);
+    if (throwOnError) {
+      console.info('[VersionSmash][Diff] SeaweedFS GetObject OK:', {
+        storage_key: storageKey,
+        bucket: S3_BUCKET,
+        httpStatus,
+        bytes: buf.length,
+        ...context,
+      });
+    }
+    return decoded;
   } catch (err) {
-    console.warn(`[VersionSmash] Failed to fetch ${storageKey} from SeaweedFS:`, err.message);
+    if (err?.code === 'STORAGE_KEY_MISSING' || err?.code === 'SEAWEEDFS_EMPTY_BODY') {
+      throw err;
+    }
+    const httpStatus = err?.$metadata?.httpStatusCode || err?.statusCode || err?.status || 502;
+    const errCode = err?.Code || err?.code || err?.name || 'SEAWEEDFS_FETCH_FAILED';
+    console.error('[VersionSmash][Diff] SeaweedFS GetObject FAILED:', {
+      storage_key: storageKey,
+      bucket: S3_BUCKET,
+      httpStatus,
+      code: errCode,
+      message: err?.message,
+      ...context,
+    });
+    if (throwOnError) {
+      const wrapped = new Error(`Không thể đọc nội dung file từ SeaweedFS (${errCode}, HTTP ${httpStatus}).`);
+      wrapped.status = httpStatus === 404 || errCode === 'NoSuchKey' ? 404 : 502;
+      wrapped.code = errCode === 'NoSuchKey' ? 'STORAGE_OBJECT_NOT_FOUND' : 'SEAWEEDFS_FETCH_FAILED';
+      wrapped.details = {
+        storage_key: storageKey,
+        httpStatus,
+        upstreamCode: errCode,
+        ...context,
+      };
+      throw wrapped;
+    }
     return '';
   }
 }
@@ -961,44 +1016,72 @@ const VersionSmashService = {
    * 6. Side-by-side file diff between 2 versions for 1 filePath
    */
   async getSideBySideFileDiff(baseId, targetId, filePath, tenant, previousPath = null) {
+    const normalizedBaseId =
+      baseId && baseId !== 'null' && baseId !== 'undefined' ? String(baseId).trim() : null;
+    const normalizedPrevPath =
+      previousPath && previousPath !== 'null' && previousPath !== 'undefined' ? previousPath : null;
+
     if (!targetId || !filePath) {
       const err = new Error('Thiếu targetId hoặc filePath.');
       err.status = 400;
+      err.code = 'INVALID_DIFF_PARAMS';
       throw err;
     }
     const targetVer = await VersionSmashRepository.getVersionById(targetId, tenant.schoolId);
     if (!targetVer) {
       const err = new Error('Không tìm thấy phiên bản đích.');
       err.status = 404;
+      err.code = 'TARGET_VERSION_NOT_FOUND';
       throw err;
     }
     if (tenant.role === 'student' && targetVer.student_id !== tenant.userId) {
       const err = new Error('FORBIDDEN');
       err.status = 403;
+      err.code = 'FORBIDDEN';
       throw err;
     }
 
     const targetFiles = await VersionSmashRepository.getVersionFiles(targetId);
-    const baseFiles = baseId ? await VersionSmashRepository.getVersionFiles(baseId) : [];
+    const baseFiles = normalizedBaseId ? await VersionSmashRepository.getVersionFiles(normalizedBaseId) : [];
 
     const normPath = normalizeEntryPath(filePath);
-    const normPrevPath = previousPath ? normalizeEntryPath(previousPath) : null;
+    const normPrevPath = normalizedPrevPath ? normalizeEntryPath(normalizedPrevPath) : null;
     const targetFile = targetFiles.find((f) => normalizeEntryPath(f.file_path) === normPath);
     let baseFile = baseFiles.find((f) => normalizeEntryPath(f.file_path) === normPath);
     if (!baseFile && normPrevPath) {
       baseFile = baseFiles.find((f) => normalizeEntryPath(f.file_path) === normPrevPath);
     }
-    if (!baseFile && targetFile) {
+    if (!baseFile && targetFile && !normalizedBaseId) {
+      baseFile = null;
+    } else if (!baseFile && targetFile) {
       baseFile = baseFiles.find((f) => f.sha256_hash === targetFile.sha256_hash);
     }
 
+    if (!baseFile && !targetFile) {
+      const err = new Error(`Không tìm thấy file "${filePath}" trong phiên bản được chọn.`);
+      err.status = 404;
+      err.code = 'DIFF_FILE_NOT_FOUND';
+      err.details = { baseVersionId: normalizedBaseId, targetVersionId: targetId, filePath };
+      throw err;
+    }
+
     const [rawBaseContent, rawTargetContent] = await Promise.all([
-      baseFile && !baseFile.is_binary_skipped ? fetchStorageContent(baseFile.storage_key) : Promise.resolve(null),
-      targetFile && !targetFile.is_binary_skipped ? fetchStorageContent(targetFile.storage_key) : Promise.resolve(null),
+      baseFile && !baseFile.is_binary_skipped
+        ? fetchStorageContent(baseFile.storage_key, {
+            throwOnError: true,
+            context: { side: 'base', versionId: normalizedBaseId, filePath: baseFile.file_path },
+          })
+        : Promise.resolve(null),
+      targetFile && !targetFile.is_binary_skipped
+        ? fetchStorageContent(targetFile.storage_key, {
+            throwOnError: true,
+            context: { side: 'target', versionId: targetId, filePath: targetFile.file_path },
+          })
+        : Promise.resolve(null),
     ]);
 
-    const baseContent = baseFile ? (rawBaseContent ?? '') : null;
-    const targetContent = targetFile ? (rawTargetContent ?? '') : null;
+    const baseContent = baseFile ? (baseFile.is_binary_skipped ? '' : (rawBaseContent ?? '')) : null;
+    const targetContent = targetFile ? (targetFile.is_binary_skipped ? '' : (rawTargetContent ?? '')) : null;
 
     let fileStatus = 'MODIFIED';
     if (!baseFile && targetFile) fileStatus = 'ADDED';
@@ -1050,8 +1133,11 @@ const VersionSmashService = {
       file_path: filePath,
       previous_path: baseFile && targetFile && baseFile.file_path !== targetFile.file_path ? baseFile.file_path : null,
       status: fileStatus,
-      base_version_id: baseId || null,
+      is_binary_skipped: Boolean(baseFile?.is_binary_skipped || targetFile?.is_binary_skipped),
+      base_version_id: normalizedBaseId,
       target_version_id: targetId,
+      base_storage_key: baseFile?.storage_key || null,
+      target_storage_key: targetFile?.storage_key || null,
       base_content: baseContent,
       target_content: targetContent,
       baseContent,
