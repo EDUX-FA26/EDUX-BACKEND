@@ -843,7 +843,10 @@ const SubmissionService = {
   enrichSubmissionAuditData(sub) {
     if (!sub) return sub;
 
-    const rawNote = sub.latest_note || sub.note || sub.declarations || sub.aiAuditLog || sub.ai_audit_log;
+    const activeVer = Array.isArray(sub.versions) && sub.versions.length > 0
+      ? (sub.versions.find(v => v.is_latest === true) || sub.versions[0])
+      : null;
+    const rawNote = activeVer?.note || sub.latest_note || sub.note || sub.declarations || sub.aiAuditLog || sub.ai_audit_log;
 
     let hasDeclaredAudit = false;
     let normalizedAudit = null;
