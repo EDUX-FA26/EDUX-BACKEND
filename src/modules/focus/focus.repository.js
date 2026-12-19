@@ -54,7 +54,7 @@ const FocusRepository = {
   },
 
   async insert(client, s) {
-    const { rows } = await client.query(
+    const { rows } = await exec(client).query(
       `INSERT INTO focus_sessions (
          user_id, todo_id, timer_mode, status, phase, phase_seq,
          phase_elapsed_ms, phase_resumed_at,
@@ -62,19 +62,19 @@ const FocusRepository = {
          note, started_at
        )
        VALUES ($1, $2, $3, 'IN_PROGRESS', 'FOCUS', 1, 0, $4, $5, $6, $7, $8, $9, $4)
-       RETURNING id`,
+       RETURNING *`,
       [
         s.userId, s.todoId, s.timerMode || 'pomodoro', s.now,
         s.focusMinutes, s.shortBreakMinutes, s.longBreakMinutes, s.longBreakEvery,
         s.note || '',
       ]
     );
-    return rows[0].id;
+    return rows[0];
   },
 
   /** Ghi lại toàn bộ trạng thái đã tính của phiên (các cột có thể thay đổi). */
   async persist(client, s) {
-    await client.query(
+    const { rows } = await client.query(
       `UPDATE focus_sessions SET
          status = $2, phase = $3, phase_seq = $4,
          phase_elapsed_ms = $5, phase_resumed_at = $6,
@@ -82,7 +82,8 @@ const FocusRepository = {
          note = $9, todo_id = $10, ended_at = $11,
          focus_minutes = $12, short_break_minutes = $13, long_break_minutes = $14,
          updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1
+       RETURNING *`,
       [
         s.id, s.status, s.phase, s.phase_seq,
         s.phase_elapsed_ms, s.phase_resumed_at,
@@ -91,6 +92,7 @@ const FocusRepository = {
         s.focus_minutes, s.short_break_minutes, s.long_break_minutes,
       ]
     );
+    return rows[0];
   },
 
   async list(userId, { statuses, todoId, from, to, page, limit }) {
@@ -136,10 +138,26 @@ const FocusRepository = {
   // ── Todo liên kết ────────────────────────────────────
   async findLinkableTodo(client, todoId, userId) {
     const { rows } = await exec(client).query(
-      `SELECT id, status FROM todos WHERE id = $1 AND user_id = $2`,
+      `SELECT id, status, title FROM todos WHERE id = $1 AND user_id = $2`,
       [todoId, userId]
     );
     return rows[0] || null;
+  },
+
+  /** Lấy nhanh vài nhiệm vụ đang mở (ưu tiên cao / Study Plan) để Trợ lý AI gợi ý cá nhân hóa. */
+  async findOpenTodosForInsights(userId, limit = 3) {
+    const { rows } = await pool.query(
+      `SELECT id, title, priority, source_type, due_date
+       FROM todos
+       WHERE user_id = $1 AND status <> 'COMPLETED'
+       ORDER BY
+         CASE priority WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END,
+         due_date ASC NULLS LAST,
+         created_at DESC
+       LIMIT $2`,
+      [userId, limit]
+    );
+    return rows;
   },
 
   // ── Thống kê (chỉ tính phiên đã kết thúc) ────────────
@@ -485,11 +503,16 @@ const FocusRepository = {
     const cancelledSessions = num(c.cancelled_sessions);
     const totalSessions = completedSessions + cancelledSessions;
 
-    let diffPercent = 0;
-    if (prevFocusSeconds > 0) {
-      diffPercent = Math.round(((curFocusSeconds - prevFocusSeconds) / prevFocusSeconds) * 100);
-    } else if (curFocusSeconds > 0) {
-      diffPercent = 100;
+    let diffPercent = null;
+    const hasPrevPeriod = Boolean(bounds.prevStartDate && bounds.prevEndDate);
+    if (hasPrevPeriod) {
+      if (prevFocusSeconds > 0) {
+        diffPercent = Math.round(((curFocusSeconds - prevFocusSeconds) / prevFocusSeconds) * 100);
+      } else if (curFocusSeconds > 0) {
+        diffPercent = 100;
+      } else {
+        diffPercent = 0;
+      }
     }
 
     const totalTodos = num(c.total_todos);
@@ -518,9 +541,9 @@ const FocusRepository = {
         completedLinkedTodos: completedTodos,
       },
       comparison: {
-        prevFocusSeconds,
+        prevFocusSeconds: hasPrevPeriod ? prevFocusSeconds : null,
         diffPercent,
-        trend: diffPercent > 0 ? 'up' : diffPercent < 0 ? 'down' : 'neutral',
+        trend: diffPercent == null ? 'neutral' : diffPercent > 0 ? 'up' : diffPercent < 0 ? 'down' : 'neutral',
       },
       today: {
         focusSeconds: Math.floor(num(t.focus_ms) / 1000),
@@ -546,11 +569,36 @@ const FocusRepository = {
       const b = await this.resolveTimeframeDates(timeframe, from, to);
       startDate = b.startDate;
       endDate = b.endDate;
-      if (!startDate) {
-        // all_time -> lấy 30 ngày gần nhất cho biểu đồ cột
-        const s = new Date(endDate || new Date().toISOString().slice(0, 10));
-        s.setDate(s.getDate() - 29);
-        startDate = s.toISOString().slice(0, 10);
+      if (!startDate || !endDate) {
+        // all_time -> lấy từ ngày học đầu tiên (tối đa 30 ngày gần nhất) tới hôm nay theo múi giờ VN
+        const { rows: rangeRows } = await pool.query(
+          `SELECT
+             (NOW() AT TIME ZONE '${TIMEZONE}')::date::text AS today,
+             MIN((ended_at AT TIME ZONE '${TIMEZONE}')::date)::text AS first_day
+           FROM focus_sessions
+           WHERE user_id = $1 AND ended_at IS NOT NULL`,
+          [userId]
+        );
+        const todayStr = rangeRows[0]?.today || new Date().toISOString().slice(0, 10);
+        const firstDay = rangeRows[0]?.first_day;
+        endDate = todayStr;
+
+        const min30 = new Date(todayStr);
+        min30.setDate(min30.getDate() - 29);
+        const min30Str = min30.toISOString().slice(0, 10);
+
+        // Nếu có dữ liệu trong vòng 30 ngày gần nhất thì vẽ gọn từ tối thiểu 7 ngày gần nhất hoặc ngày đầu tiên
+        const min7 = new Date(todayStr);
+        min7.setDate(min7.getDate() - 6);
+        const min7Str = min7.toISOString().slice(0, 10);
+
+        if (!firstDay || firstDay >= min7Str) {
+          startDate = min7Str;
+        } else if (firstDay < min30Str) {
+          startDate = min30Str;
+        } else {
+          startDate = firstDay;
+        }
       }
     }
 
