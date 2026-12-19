@@ -822,6 +822,8 @@ ${oralExamLogs || "Chưa có bản ghi phỏng vấn Viva."}
 - TUYỆT ĐỐI KHÔNG đánh giá, không trừ điểm hay đề cập đến bất kỳ tiêu chí nào khác nằm ngoài danh sách này.
 - Điểm awarded_score của mỗi tiêu chí KHÔNG ĐƯỢC vượt quá max_score quy định của tiêu chí đó (nằm trong khoảng từ 0.0 đến max_score).
 - Điểm total_score_10 là tổng điểm awarded_score của các tiêu chí active (thang 10.0).
+- TÁCH BẠCH KHAI BÁO AI & ĐIỂM KỸ THUẬT: Khai báo AI chi tiết/trung thực CHỈ phản ánh ở "audit_integrity" (match_percentage, ai_transparency_index, reflection_depth); TUYỆT ĐỐI KHÔNG dùng khai báo AI đẹp để cộng bù điểm cho phần thiếu/lỗi trong mã nguồn.
+- SIẾT NEO ĐIỂM NHÓM BÀI ~70-80% YÊU CẦU: Với bài mới đạt ~70-80% yêu cầu, KHÔNG neo điểm cao (>= 7.5). Nếu phát hiện thiếu sót chức năng cốt lõi hoặc lỗ hổng bảo mật rõ ràng (như lưu mật khẩu plaintext/thiếu hash, hardcode secret, thiếu validate đầu vào hoặc thiếu xử lý ngoại lệ/ca biên), BẮT BUỘC hạ điểm trực tiếp ở các tiêu chí kỹ thuật liên quan xuống khoảng 50%-70% max_score để total_score_10 phản ánh đúng thực tế (~5.5-6.8).
 - LƯU Ý PHÂN BIỆT "DECLARED_AI_USAGE" VÀ "SELF_WRITTEN_NO_AI":
   + Tuyệt đối KHÔNG coi tiêu chí "SELF_WRITTEN_NO_AI" là thiếu khai báo hay khai báo đối phó; không trừ điểm học thuật chỉ vì sinh viên không dùng AI ở tiêu chí đó.
   + Chấm điểm học thuật dựa trên chất lượng thực tế của mã nguồn so với yêu cầu đề bài.
@@ -1061,12 +1063,12 @@ async function callGeminiJsonPool({
   const candidateModels = singleModel
     ? [primaryModel]
     : Array.from(
-        new Set([
-          primaryModel,
-          "gemini-3.5-flash-lite",
-          "gemini-3.5-flash",
-        ])
-      );
+      new Set([
+        primaryModel,
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+      ])
+    );
 
   const baseGenerateConfig = {
     ...(systemInstruction
@@ -1181,11 +1183,11 @@ async function callGeminiJsonPool({
       );
       const response = timeoutMs > 0
         ? await Promise.race([
-            callPromise,
-            new Promise((_, reject) => {
-              timeoutHandle = setTimeout(() => reject(new Error(`GEMINI_TIMEOUT_${timeoutMs}MS`)), timeoutMs);
-            }),
-          ]).finally(() => clearTimeout(timeoutHandle))
+          callPromise,
+          new Promise((_, reject) => {
+            timeoutHandle = setTimeout(() => reject(new Error(`GEMINI_TIMEOUT_${timeoutMs}MS`)), timeoutMs);
+          }),
+        ]).finally(() => clearTimeout(timeoutHandle))
         : await callPromise;
 
       const finishReason =
