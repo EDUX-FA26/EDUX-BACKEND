@@ -18,8 +18,10 @@ const MAIN_LOGIC_EXT_REGEX = /\.(java|js|jsx|ts|tsx|py|go|cpp|cs)$/i;
 const IGNORED_DIR_REGEX = /(^|\/)(node_modules|\.git|dist|build|\.next|out|target|bin|obj|coverage|__pycache__|\.venv|venv|\.idea|\.vscode)\//i;
 const IGNORED_FILE_REGEX = /(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock|cargo\.lock|poetry\.lock|\.min\.(js|css)|\.map|\.d\.ts|\.(png|jpe?g|gif|svg|ico|webp|bmp|pdf|woff2?|ttf|eot|mp4|mp3|zip|tar|gz|jar|class|exe|dll|so|dylib|pyc|o|a))$/i;
 const MAX_SOURCE_CONTEXT_CHARS = 12000;
-const MAX_AUDIT_SOURCE_CHARS = 9000;
+const MAX_AUDIT_SOURCE_CHARS = 8000;
 const MAX_VIVA_SOURCE_CHARS = 5000;
+const AI_HARD_BUDGET_MS = 8500;
+const SEAWEED_READ_TIMEOUT_MS = 2500;
 
 function isIgnoredEntry(filePath = '') {
   const normalized = String(filePath).replace(/\\/g, '/');
@@ -224,13 +226,19 @@ async function extractSubmissionFiles(filesList) {
   if (zipFileMeta && zipFileMeta.key) {
     try {
       const command = new GetObjectCommand({ Bucket: S3_BUCKET, Key: zipFileMeta.key });
-      const res = await s3.send(command);
+      const res = await s3.send(command, { abortSignal: AbortSignal.timeout(SEAWEED_READ_TIMEOUT_MS) });
       const chunks = [];
       for await (const chunk of res.Body) {
         chunks.push(chunk);
       }
       zipBuffer = Buffer.concat(chunks);
     } catch (err) {
+      const status = err?.$metadata?.httpStatusCode;
+      if (status === 404 || err?.name === 'NoSuchKey' || err?.Code === 'NoSuchKey') {
+        console.warn(`[extractSubmissionFiles] ZIP không tồn tại trên SeaweedFS (404): ${zipFileMeta.key}`);
+      } else {
+        console.warn(`[extractSubmissionFiles] Lỗi đọc ZIP (${status || err?.name || 'ERR'}): ${err.message}`);
+      }
       if (fs.existsSync('temp_sub.zip')) {
         zipBuffer = fs.readFileSync('temp_sub.zip');
       }
@@ -330,7 +338,7 @@ async function extractSubmissionFiles(filesList) {
         const fileName = f.name || f.filename || f.key;
         try {
           const command = new GetObjectCommand({ Bucket: S3_BUCKET, Key: f.key });
-          const res = await s3.send(command);
+          const res = await s3.send(command, { abortSignal: AbortSignal.timeout(SEAWEED_READ_TIMEOUT_MS) });
           const chunks = [];
           for await (const chunk of res.Body) {
             chunks.push(chunk);
@@ -365,7 +373,12 @@ async function extractSubmissionFiles(filesList) {
             });
           }
         } catch (fErr) {
-          console.warn(`[extractSubmissionFiles] Lỗi đọc file ${fileName}:`, fErr.message);
+          const status = fErr?.$metadata?.httpStatusCode;
+          if (status === 404 || fErr?.name === 'NoSuchKey' || fErr?.Code === 'NoSuchKey') {
+            console.warn(`[extractSubmissionFiles] File 404 trên SeaweedFS, bỏ qua ngay: ${fileName}`);
+          } else {
+            console.warn(`[extractSubmissionFiles] Lỗi đọc file ${fileName}:`, fErr.message);
+          }
         }
       }));
 
@@ -676,7 +689,8 @@ const GradingService = {
    * @param {Object} tenant
    */
   async auditRubricForSubmission(submissionId, clientContext = {}, tenant) {
-    const prepareStart = Date.now();
+    const totalStart = Date.now();
+    const requestId = clientContext.requestId || `ai-rubric-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const force = Boolean(clientContext.force);
 
     // 1. Lấy toàn bộ thông tin bài nộp, đề bài, version từ Database thực tế theo school_id
@@ -766,7 +780,6 @@ const GradingService = {
     const extractedData = await extractSubmissionFiles(filesList);
 
     const sourceCode = buildBoundedSourceContext(extractedData, clientContext, filesList, MAX_AUDIT_SOURCE_CHARS);
-    const vivaSourceCode = buildBoundedSourceContext(extractedData, clientContext, filesList, MAX_VIVA_SOURCE_CHARS);
     let gitHistoryStr = '';
 
     if (extractedData && extractedData.fileTree.length > 0) {
@@ -975,8 +988,7 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
           { index: 5, criterion_key: 'REFLECTION', criteria_name: 'Reflection', weight_percent: 10, max_score: 1.0 },
         ];
 
-    // 8. Chạy song song (Promise.all): (1) Thanh tra AI Audit & Rubric và (2) Sinh 3 câu hỏi vấn đáp từ AST
-    // Mỗi bước hoàn thành sẽ tự động lưu cache từng phần xuống PostgreSQL ngay lập tức.
+    // 8. Gọi 1 lần duy nhất Gemini (Audit + 3 câu Viva) với hard budget 8500ms; quá hạn hoặc lỗi -> fallback ngay
     const effectiveAuditStats = hasAiInteractionsInDb && rubricAuditStats.declaredAiCount === 0
       ? null
       : rubricAuditStats;
@@ -994,91 +1006,46 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
       noAiNote: noAiNote,
       courseTopics: auditData.courseTopics || [],
       rubricAuditStats: effectiveAuditStats,
+      timeoutMs: AI_HARD_BUDGET_MS,
     };
 
-    const canPartialCache = Boolean(auditData.latestVersion && auditData.submission);
-    const cachedViva = (!force && partialCachedEval?.viva_questions)
-      ? (typeof partialCachedEval.viva_questions === 'string'
-          ? JSON.parse(partialCachedEval.viva_questions)
-          : partialCachedEval.viva_questions)
-      : null;
+    const prepareMs = Date.now() - totalStart;
+    const aiStart = Date.now();
+    let aiSource = 'gemini';
+    let result;
 
-    const prepareInputMs = Date.now() - prepareStart;
-    let auditGeminiMs = 0;
-    let vivaGeminiMs = 0;
-    const cachedVivaUsed = Array.isArray(cachedViva) && cachedViva.length > 0;
-
-    const auditStart = Date.now();
-    const auditPromise = evaluateRubricAuditOnlyWithGemini(geminiParams)
-      .catch((evalErr) => {
-        console.warn(`[ART-AI] evaluateRubricAuditOnlyWithGemini thất bại (${evalErr.status || evalErr.message}). Kích hoạt Fallback...`);
-        return generatePedagogicalFallbackResult(geminiParams);
-      })
-      .then(async (auditRes) => {
-        auditGeminiMs = Date.now() - auditStart;
-        if (canPartialCache) {
-          const safeRisk = !isAiRequired ? 'low' : normalizeRiskLevel(
-            auditRes?.risk_level || auditRes?.audit_integrity?.riskLevel || auditRes?.audit_integrity?.risk_level || 'low'
-          );
-          const rawScore = Number(auditRes?.audit_integrity?.match_percentage);
-          const safeTransparency = !isAiRequired ? 100.0 : (Number.isFinite(rawScore) ? Math.max(0, Math.min(100, rawScore)) : 95.0);
-          GradingRepository.saveAiEvaluation({
-            school_id: tenant.schoolId,
-            submission_id: submissionId,
-            submission_version_id: auditData.latestVersion.id,
-            assignment_id: auditData.submission.assignment_id,
-            student_id: auditData.submission.student_id,
-            class_id: auditData.submission.class_id,
-            pattern: normalizePattern(auditRes?.pattern || 'collaborative_usage'),
-            risk_level: safeRisk,
-            transparency_score: safeTransparency,
-            summary: auditRes?.overall_verdict || auditRes?.ai_verdict || '',
-            evaluation_data: auditRes,
-            rubric_scores: auditRes?.rubric_scores || null,
-            viva_questions: null,
-            total_score: auditRes?.total_score_10 ?? auditRes?.total_score ?? null,
-            overall_verdict: auditRes?.overall_verdict || auditRes?.ai_verdict || ''
-          }).catch((e) => console.warn('[ART-AI] Partial save (Audit) failed:', e.message));
-        }
-        return auditRes;
+    try {
+      let budgetTimer;
+      const budgetPromise = new Promise((_, reject) => {
+        budgetTimer = setTimeout(() => reject(new Error(`AI_HARD_BUDGET_${AI_HARD_BUDGET_MS}MS_EXCEEDED`)), AI_HARD_BUDGET_MS);
       });
+      result = await Promise.race([
+        evaluateRubricWithGemini(geminiParams),
+        budgetPromise,
+      ]).finally(() => clearTimeout(budgetTimer));
 
-    const vivaStart = Date.now();
-    const vivaPromise = (cachedVivaUsed
-      ? Promise.resolve(cachedViva)
-      : generateVivaQuestionsFromAstWithGemini({ ...geminiParams, sourceCode: vivaSourceCode })
-          .catch((vivaErr) => {
-            console.warn(`[ART-AI] generateVivaQuestionsFromAstWithGemini thất bại (${vivaErr.status || vivaErr.message}). Dùng fallback Viva...`);
-            const fb = generatePedagogicalFallbackResult({ ...geminiParams, sourceCode: vivaSourceCode });
-            return Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3) : [];
-          })
-          .then(async (vivaRes) => {
-            vivaGeminiMs = Date.now() - vivaStart;
-            if (canPartialCache && Array.isArray(vivaRes) && vivaRes.length > 0) {
-              GradingRepository.saveAiEvaluation({
-                school_id: tenant.schoolId,
-                submission_id: submissionId,
-                submission_version_id: auditData.latestVersion.id,
-                assignment_id: auditData.submission.assignment_id,
-                student_id: auditData.submission.student_id,
-                class_id: auditData.submission.class_id,
-                viva_questions: vivaRes,
-              }).catch((e) => console.warn('[ART-AI] Partial save (Viva) failed:', e.message));
-            }
-            return vivaRes;
-          })
-    );
-
-    const [auditResult, vivaQuestions] = await Promise.all([auditPromise, vivaPromise]);
-    let result = {
-      ...auditResult,
-      viva_questions: Array.isArray(vivaQuestions) && vivaQuestions.length > 0
-        ? vivaQuestions
-        : (auditResult?.viva_questions || []),
-    };
+      if (!result || result?._geminiMeta?.source === 'fallback') {
+        aiSource = 'fallback';
+      }
+    } catch (aiErr) {
+      aiSource = 'fallback';
+      console.warn(`[ART-AI] Fallback triggered (${aiErr?.status || aiErr?.message})`);
+      result = generatePedagogicalFallbackResult(geminiParams);
+    }
+    const aiMs = Date.now() - aiStart;
 
     // BƯỚC 3: CƠ CHẾ PHÒNG VỆ HẬU KỲ (BACKEND SCORING GUARDRAILS)
     result = applyScoringGuardrails(result, finalActiveRubrics, isAiRequired && !isNoAiUsed, isNoAiUsed, effectiveAuditStats);
+
+    if (!Array.isArray(result.viva_questions) || result.viva_questions.length < 3) {
+      const fbViva = generatePedagogicalFallbackResult(geminiParams)?.viva_questions || [];
+      const merged = Array.isArray(result.viva_questions) ? [...result.viva_questions] : [];
+      for (const q of fbViva) {
+        if (merged.length >= 3) break;
+        merged.push({ ...q, id: merged.length + 1 });
+      }
+      result.viva_questions = merged.slice(0, 3);
+    }
 
     result.no_ai_used = isNoAiUsed;
     result.no_ai_note = noAiNote;
@@ -1090,7 +1057,6 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
     }
 
     // 9. Lưu kết quả snapshot vào DB để cố định, không bị tự động thay đổi điểm số khi reload
-    const persistStart = Date.now();
     try {
       if (auditData.latestVersion && auditData.submission) {
         const safeRiskLevel = !isAiRequired ? 'low' : normalizeRiskLevel(
@@ -1145,24 +1111,8 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
     } catch (saveErr) {
       console.warn('[ART-AI] Failed to save evaluation snapshot to DB:', saveErr.message);
     }
-    const persistMs = Date.now() - persistStart;
-
-    const auditMeta = auditResult?._geminiMeta;
-    const vivaMeta = vivaQuestions?._geminiMeta;
-    console.log(`[ART-AI Timing] submission=${submissionId}`, {
-      prepareInputMs,
-      auditGeminiMs,
-      vivaGeminiMs,
-      persistMs,
-      auditModel: auditMeta?.model || 'fallback',
-      auditPromptTokens: auditMeta?.promptTokens ?? null,
-      auditThoughtsTokenCount: auditMeta?.thoughtsTokenCount ?? null,
-      vivaModel: cachedVivaUsed ? 'cached' : (vivaMeta?.model || 'fallback'),
-      vivaPromptTokens: vivaMeta?.promptTokens ?? null,
-      vivaThoughtsTokenCount: vivaMeta?.thoughtsTokenCount ?? null,
-      auditSourceChars: sourceCode.length,
-      vivaSourceChars: vivaSourceCode.length,
-    });
+    const totalMs = Date.now() - totalStart;
+    console.log(`[ART-AI Summary] requestId=${requestId} prepareMs=${prepareMs} aiMs=${aiMs} totalMs=${totalMs} source=${aiSource}`);
 
     return result;
   },

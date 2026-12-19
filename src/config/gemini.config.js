@@ -125,8 +125,8 @@ async function callGeminiWithRetry(promptFn, maxRetries = 4, initialDelay = 1500
       );
 
       if (isTransientError && attempt < maxRetries) {
-        const jitter = Math.floor(Math.random() * 400);
-        const waitTime = delay + jitter;
+        const jitter = initialDelay <= 400 ? Math.floor(Math.random() * 100) : Math.floor(Math.random() * 400);
+        const waitTime = initialDelay <= 400 ? Math.min(delay + jitter, 400) : (delay + jitter);
         console.warn(`[Gemini API] Gặp lỗi tạm thời (${status || '503 High Demand'}), thử lại lần ${attempt}/${maxRetries} sau ${waitTime}ms...`);
         await new Promise((resolve) => setTimeout(resolve, waitTime));
         delay = Math.min(delay * 2, 8000);
@@ -646,7 +646,7 @@ function applyScoringGuardrails(aiRawResult, activeRubrics, aiDeclarationRequire
  * @param {Array} data.activeRubrics Danh sách rubric active đã được lọc và chuẩn hóa
  * @param {boolean} data.aiDeclarationRequired Cờ bài tập có yêu cầu khai báo AI Audit Log hay không
  */
-async function evaluateRubricAuditOnlyWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null }) {
+async function evaluateRubricAuditOnlyWithGemini({ assignmentInfo, sourceCode, gitHistory, aiAuditSummary, oralExamLogs, rubricConfigs, activeRubrics, aiDeclarationRequired = true, noAiUsed = false, noAiNote = '', courseTopics = [], rubricAuditStats = null, includeViva = false, singleModel = null, timeoutMs = 8500 }) {
   // Ưu tiên key audit riêng để tránh quá tải key chính
   const auditKey = process.env.GEMINI_API_KEY_AUDIT || process.env.GEMINI_API_KEY;
   if (!auditKey) {
@@ -895,12 +895,35 @@ ${topicsInstruction}
       overall_verdict: {
         type: Type.STRING,
         description: "Kết luận thẩm định súc tích (2-3 câu) bằng Tiếng Việt có dấu, đi thẳng vào trọng tâm kỹ thuật"
-      }
+      },
+      ...(includeViva ? {
+        viva_questions: {
+          type: Type.ARRAY,
+          description: "Đúng 3 câu hỏi vấn đáp Viva ngắn gọn dựa trên AST và mã nguồn thực tế",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.INTEGER },
+              rubric_criterion: { type: Type.STRING },
+              target_file: { type: Type.STRING },
+              target_code_snippet: { type: Type.STRING },
+              question: { type: Type.STRING },
+              expected_answer_criteria: { type: Type.STRING }
+            },
+            required: ["id", "rubric_criterion", "target_file", "target_code_snippet", "question", "expected_answer_criteria"]
+          }
+        }
+      } : {})
     },
-    required: ["grading_breakdown", "total_score_10", "risk_level", "overall_verdict"]
+    required: includeViva
+      ? ["grading_breakdown", "total_score_10", "risk_level", "overall_verdict", "viva_questions"]
+      : ["grading_breakdown", "total_score_10", "risk_level", "overall_verdict"]
   };
 
-  const concisePrompt = `${prompt}\n\nLƯU Ý TỐC ĐỘ & ĐỘ SÚC TÍCH: Trả lời ngắn gọn, đi thẳng vào trọng tâm kỹ thuật (mỗi comment 1-2 câu, overall_verdict 2-3 câu).`;
+  const vivaSuffix = includeViva
+    ? `\nBẮT BUỘC sinh thêm đúng 3 câu hỏi vấn đáp Viva trong "viva_questions": mỗi câu chỉ đích danh "target_file" và "target_code_snippet" (<= 2 dòng); "question" và "expected_answer_criteria" tối đa 2 câu.`
+    : '';
+  const concisePrompt = `${prompt}\n\nLƯU Ý TỐC ĐỘ & ĐỘ SÚC TÍCH: Trả lời ngắn gọn, đi thẳng vào trọng tâm kỹ thuật (mỗi comment 1-2 câu, overall_verdict 2-3 câu).${vivaSuffix}`;
 
   const parsed = await callGeminiJsonPool({
     prompt: concisePrompt,
@@ -909,12 +932,21 @@ ${topicsInstruction}
     maxOutputTokens: 8192,
     temperature: 0.1,
     auditKey,
-    tag: 'Gemini Audit',
+    tag: includeViva ? 'Gemini Audit+Viva' : 'Gemini Audit',
+    singleModel,
+    maxRetries: 2,
+    retryDelayMs: 300,
+    timeoutMs,
   });
 
-
   if (!parsed) {
-    return generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
+    const fallbackResult = generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
+    Object.defineProperty(fallbackResult, '_geminiMeta', {
+      value: { source: 'fallback', model: 'fallback' },
+      enumerable: false,
+      configurable: true,
+    });
+    return fallbackResult;
   }
 
   // Áp dụng Guardrails để kiểm tra, ép trần max_score và tính tổng thang 10.0
@@ -949,10 +981,32 @@ ${topicsInstruction}
     guardrailed.recommended_topics = [];
   }
 
+  if (includeViva) {
+    let vivaList = Array.isArray(guardrailed.viva_questions) ? guardrailed.viva_questions.slice(0, 3) : [];
+    if (vivaList.length < 3) {
+      const fb = generatePedagogicalFallbackResult({ assignmentInfo, sourceCode, aiAuditSummary, activeRubrics: finalActiveRubrics, rubricConfigs: finalActiveRubrics, aiDeclarationRequired, noAiUsed, noAiNote, courseTopics, rubricAuditStats });
+      const fbViva = Array.isArray(fb?.viva_questions) ? fb.viva_questions : [];
+      for (const q of fbViva) {
+        if (vivaList.length >= 3) break;
+        vivaList.push({ ...q, id: vivaList.length + 1 });
+      }
+    }
+    guardrailed.viva_questions = vivaList.map((q, idx) => ({
+      id: q.id || idx + 1,
+      rubric_criterion: q.rubric_criterion || 'IMPLEMENTATION_QUALITY',
+      target_file: q.target_file || 'SourceCode',
+      target_code_snippet: q.target_code_snippet || q.target_function_or_snippet || '',
+      target_function_or_snippet: q.target_code_snippet || q.target_function_or_snippet || '',
+      question: q.question || '',
+      expected_answer_criteria: q.expected_answer_criteria || q.expected_answer_key || '',
+      expected_answer_key: q.expected_answer_criteria || q.expected_answer_key || '',
+    }));
+  }
+
   const sanitizedAudit = sanitizeObjectStrings(guardrailed);
   if (parsed?._geminiMeta) {
     Object.defineProperty(sanitizedAudit, '_geminiMeta', {
-      value: parsed._geminiMeta,
+      value: { source: 'gemini', ...parsed._geminiMeta },
       enumerable: false,
       configurable: true,
     });
@@ -971,7 +1025,11 @@ async function callGeminiJsonPool({
   maxOutputTokens = 8192,
   temperature = 0.1,
   auditKey,
-  tag = 'Gemini JSON'
+  tag = 'Gemini JSON',
+  singleModel = null,
+  maxRetries = 2,
+  retryDelayMs = 300,
+  timeoutMs = 8500
 }) {
   const effectiveKey =
     auditKey ||
@@ -994,18 +1052,21 @@ async function callGeminiJsonPool({
   );
 
   const primaryModel = normalizeGeminiModel(
+    singleModel ||
     process.env.GEMINI_MODEL_AUDIT ||
     process.env.GEMINI_MODEL,
     "gemini-3.5-flash-lite"
   );
 
-  const candidateModels = Array.from(
-    new Set([
-      primaryModel,
-      "gemini-3.5-flash-lite",
-      "gemini-3.5-flash",
-    ])
-  );
+  const candidateModels = singleModel
+    ? [primaryModel]
+    : Array.from(
+        new Set([
+          primaryModel,
+          "gemini-3.5-flash-lite",
+          "gemini-3.5-flash",
+        ])
+      );
 
   const baseGenerateConfig = {
     ...(systemInstruction
@@ -1104,18 +1165,28 @@ async function callGeminiJsonPool({
       );
 
       const startedAt = Date.now();
-      // Chỉ retry 1 lần (maxRetries = 2) trên model đầu tiên; các model fallback chỉ thử 1 lần để tránh cộng dồn thời gian chết.
-      const modelMaxRetries = mIdx === 0 ? 2 : 1;
+      // Chỉ retry 1 lần (maxRetries = 2, <= 400ms) trên model đầu tiên; các model fallback chỉ thử 1 lần.
+      const modelMaxRetries = mIdx === 0 ? Math.min(maxRetries, 2) : 1;
+      const modelRetryDelay = Math.min(retryDelayMs, 400);
 
-      const response = await callGeminiWithRetry(
+      let timeoutHandle;
+      const callPromise = callGeminiWithRetry(
         () => currentAi.models.generateContent({
           model: currentModel,
           contents: prompt,
           config: generateConfig,
         }),
         modelMaxRetries,
-        600
+        modelRetryDelay
       );
+      const response = timeoutMs > 0
+        ? await Promise.race([
+            callPromise,
+            new Promise((_, reject) => {
+              timeoutHandle = setTimeout(() => reject(new Error(`GEMINI_TIMEOUT_${timeoutMs}MS`)), timeoutMs);
+            }),
+          ]).finally(() => clearTimeout(timeoutHandle))
+        : await callPromise;
 
       const finishReason =
         response?.candidates?.[0]?.finishReason;
@@ -1407,17 +1478,15 @@ ${sourceCode || 'Không có mã nguồn.'}`;
 }
 
 /**
- * 2. Hàm tổng hợp tương thích ngược: chạy song song Audit Rubric + Sinh 3 câu hỏi AST Viva qua Promise.all
+ * 2. Hàm tổng hợp 1 lần gọi duy nhất cho Audit Rubric + 3 câu hỏi AST Viva (gemini-3.5-flash-lite, hard budget 8500ms)
  */
 async function evaluateRubricWithGemini(params) {
-  const [auditResult, vivaQuestions] = await Promise.all([
-    evaluateRubricAuditOnlyWithGemini(params),
-    generateVivaQuestionsFromAstWithGemini(params),
-  ]);
-  return {
-    ...auditResult,
-    viva_questions: Array.isArray(vivaQuestions) ? vivaQuestions : (auditResult?.viva_questions || []),
-  };
+  return evaluateRubricAuditOnlyWithGemini({
+    ...params,
+    includeViva: true,
+    singleModel: 'gemini-3.5-flash-lite',
+    timeoutMs: params?.timeoutMs || 8500,
+  });
 }
 
 function cleanVietnameseEncoding(str) {
