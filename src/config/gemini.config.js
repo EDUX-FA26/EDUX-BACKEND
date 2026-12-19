@@ -822,8 +822,12 @@ ${oralExamLogs || "Chưa có bản ghi phỏng vấn Viva."}
 - TUYỆT ĐỐI KHÔNG đánh giá, không trừ điểm hay đề cập đến bất kỳ tiêu chí nào khác nằm ngoài danh sách này.
 - Điểm awarded_score của mỗi tiêu chí KHÔNG ĐƯỢC vượt quá max_score quy định của tiêu chí đó (nằm trong khoảng từ 0.0 đến max_score).
 - Điểm total_score_10 là tổng điểm awarded_score của các tiêu chí active (thang 10.0).
-- TÁCH BẠCH KHAI BÁO AI & ĐIỂM KỸ THUẬT: Khai báo AI chi tiết/trung thực CHỈ phản ánh ở "audit_integrity" (match_percentage, ai_transparency_index, reflection_depth); TUYỆT ĐỐI KHÔNG dùng khai báo AI đẹp để cộng bù điểm cho phần thiếu/lỗi trong mã nguồn.
-- SIẾT NEO ĐIỂM NHÓM BÀI ~70-80% YÊU CẦU: Với bài mới đạt ~70-80% yêu cầu, KHÔNG neo điểm cao (>= 7.5). Nếu phát hiện thiếu sót chức năng cốt lõi hoặc lỗ hổng bảo mật rõ ràng (như lưu mật khẩu plaintext/thiếu hash, hardcode secret, thiếu validate đầu vào hoặc thiếu xử lý ngoại lệ/ca biên), BẮT BUỘC hạ điểm trực tiếp ở các tiêu chí kỹ thuật liên quan xuống khoảng 50%-70% max_score để total_score_10 phản ánh đúng thực tế (~5.5-6.8).
+- TÁCH BẠCH KHAI BÁO AI & ĐIỂM KỸ THUẬT: Đánh giá đồng thời 2 vế độc lập: (1) tỷ lệ đáp ứng yêu cầu thực tế trên AST/mã nguồn và (2) mức độ khai báo/đối soát AI thực tế. Khai báo AI chi tiết/trung thực CHỈ phản ánh ở "audit_integrity" (match_percentage, ai_transparency_index, reflection_depth); TUYỆT ĐỐI KHÔNG dùng khai báo AI đẹp để cộng bù điểm cho phần thiếu/lỗi trong mã nguồn.
+- KHUNG NEO ĐIỂM BẮT BUỘC:
+  + Bài đáp ứng một phần (~70-80% yêu cầu) và khai báo AI chỉ một phần: "total_score_10" PHẢI nằm gọn trong vùng 5.5-6.9/10 (các tiêu chí kỹ thuật liên quan khoảng 50%-70% max_score).
+  + Nếu có lỗ hổng bảo mật rõ ràng (lưu mật khẩu plaintext/thiếu hash, hardcode secret, thiếu validate đầu vào) hoặc còn TODO/chức năng cốt lõi bỏ dở nặng: hạ điểm thấp hơn nữa (có thể < 5.5 ở tổng điểm nếu nhiều lỗi nặng).
+  + Mốc >= 9.5/10 CHỈ dành cho bài hoàn thiện đầy đủ toàn bộ yêu cầu, xử lý ca biên tốt, không có lỗ hổng/TODO nặng và đối soát AI nhất quán.
+  + Với bài khai báo AI chỉ một phần (thiếu đối soát hoặc còn tiêu chí bỏ trống), KHÔNG tự chấm "match_percentage": 100 hay "ai_transparency_index": "A+" — phản ánh đúng tỷ lệ khai báo thực tế.
 - LƯU Ý PHÂN BIỆT "DECLARED_AI_USAGE" VÀ "SELF_WRITTEN_NO_AI":
   + Tuyệt đối KHÔNG coi tiêu chí "SELF_WRITTEN_NO_AI" là thiếu khai báo hay khai báo đối phó; không trừ điểm học thuật chỉ vì sinh viên không dùng AI ở tiêu chí đó.
   + Chấm điểm học thuật dựa trên chất lượng thực tế của mã nguồn so với yêu cầu đề bài.
