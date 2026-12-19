@@ -6,6 +6,7 @@
  */
 
 const { pool } = require("../../config/db.config");
+const { collectUsage, classifyDeclaration } = require("./aiUsageReport");
 
 /**
  * Helper trích xuất danh sách khai báo AI từ chuỗi JSON note trong submission_versions
@@ -14,7 +15,7 @@ const extractDeclarationsFromNote = (rawNote) => {
   if (!rawNote) return { declarations: [], scopeCount: 0, parsed: null };
   try {
     const parsed =
-      typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote;
+      typeof rawNote === "string" ? JSON.parse(rawNote.trim().replace(/^note:\s*/i, "")) : rawNote;
     if (!parsed || typeof parsed !== "object") {
       return { declarations: [], scopeCount: 0, parsed: null };
     }
@@ -22,37 +23,36 @@ const extractDeclarationsFromNote = (rawNote) => {
     const list = [];
     let scopeCount = 0;
 
+    const addDeclarations = (items) => {
+      if (Array.isArray(items)) list.push(...items);
+      else if (items && typeof items === "object") list.push(...Object.values(items));
+    };
     if (Array.isArray(parsed.scopes) && parsed.scopes.length > 0) {
       scopeCount = parsed.scopes.length;
       for (const scope of parsed.scopes) {
-        if (!scope || !scope.declarations) continue;
-        if (Array.isArray(scope.declarations)) {
-          list.push(...scope.declarations);
-        } else if (typeof scope.declarations === "object") {
-          list.push(...Object.values(scope.declarations));
-        }
+        if (scope) addDeclarations(scope.declarations || scope.aiAuditLog);
       }
-    } else if (parsed.declarations) {
+    } else if (parsed.declarations || parsed.aiAuditLog || Array.isArray(parsed)) {
       scopeCount = 1;
-      if (Array.isArray(parsed.declarations)) {
-        list.push(...parsed.declarations);
-      } else if (typeof parsed.declarations === "object") {
-        list.push(...Object.values(parsed.declarations));
-      }
+      addDeclarations(parsed.declarations || parsed.aiAuditLog || parsed);
+    } else if (["decomposition", "pattern", "pattern_recognition", "abstraction", "algorithmic", "algorithmic_thinking", "reflection"].some(k => parsed[k])) {
+      scopeCount = 1;
+      addDeclarations(parsed);
     }
 
     const validDeclarations = list
       .filter((item) => item && typeof item === "object")
       .map((item) => ({
-        tool: String(item.aiTool || item.tool || item.ai_tool || "").trim(),
+        ...item,
+        tool: String(item.aiTool || item.tool || item.ai_tool || item.ai_tool_used || item.toolUsed || item.tool_used || "").trim(),
         decision: String(
-          item.decision || item.student_decision || item.studentDecision || ""
+          item.decision || item.student_decision || item.studentDecision || item.decisionStatus || item.decision_status || item.yourDecision || item.your_decision || ""
         ).trim(),
         criterion: String(
           item.title || item.rubricKey || item.criterion || ""
         ).trim(),
       }))
-      .filter((item) => item.tool || item.decision);
+      .filter((item) => classifyDeclaration(item).recorded);
 
     return { declarations: validDeclarations, scopeCount, parsed };
   } catch {
@@ -302,30 +302,26 @@ const getAiUsageStats = async (schoolId, userId, role) => {
   const params = isLecturer ? [schoolId, userId] : [schoolId];
   const lecturerFilter = isLecturer ? "AND c.lecturer_id = $2" : "";
 
-  const [interactionsToolRes, interactionsDecisionRes, versionsRes, aiEvalsRes] =
+  const [interactionsRes, versionsRes, aiEvalsRes] =
     await Promise.all([
       pool.query(
-        `SELECT ai.ai_tool, COUNT(*)::int AS count
+        `SELECT ai.id, ai.submission_id, ai.submission_version_id,
+          ai.ai_tool, ai.student_decision,
+          s.no_ai_used, a.title AS assignment_title, c.class_code
         FROM ai_interactions ai
-        JOIN assignments a ON a.id = ai.assignment_id
+        JOIN submission_versions sv ON sv.id = ai.submission_version_id AND sv.submission_id = ai.submission_id
+        JOIN submissions s ON s.id = sv.submission_id AND s.assignment_id = ai.assignment_id AND s.student_id = ai.student_id
+        JOIN assignments a ON a.id = s.assignment_id
         JOIN classes c ON c.id = a.class_id
         WHERE c.school_id = $1 ${lecturerFilter}
-        GROUP BY ai.ai_tool`,
-        params
-      ),
-      pool.query(
-        `SELECT ai.student_decision, COUNT(*)::int AS count
-        FROM ai_interactions ai
-        JOIN assignments a ON a.id = ai.assignment_id
-        JOIN classes c ON c.id = a.class_id
-        WHERE c.school_id = $1 ${lecturerFilter} AND ai.student_decision IS NOT NULL
-        GROUP BY ai.student_decision`,
+          AND ai.school_id = $1 AND sv.school_id = $1 AND s.school_id = $1
+          AND sv.is_latest = true AND s.status <> 'draft'`,
         params
       ),
       pool.query(
         `SELECT
-          sv.submission_id,
-          sv.note,
+          sv.id AS submission_version_id, sv.submission_id,
+          sv.note, s.no_ai_used,
           a.title AS assignment_title,
           c.class_code
         FROM submission_versions sv
@@ -333,7 +329,8 @@ const getAiUsageStats = async (schoolId, userId, role) => {
         JOIN assignments a ON a.id = s.assignment_id
         JOIN classes c ON c.id = a.class_id
         WHERE c.school_id = $1 ${lecturerFilter}
-          AND sv.is_latest = true AND sv.note IS NOT NULL`,
+          AND sv.school_id = $1 AND s.school_id = $1
+          AND sv.is_latest = true AND s.status <> 'draft'`,
         params
       ),
       pool.query(
@@ -350,95 +347,24 @@ const getAiUsageStats = async (schoolId, userId, role) => {
           a.title AS assignment_title,
           c.class_code
         FROM ai_evaluations ae
-        JOIN classes c ON ae.class_id = c.id
-        JOIN submissions s ON s.id = ae.submission_id
+        JOIN submission_versions sv ON sv.id = ae.submission_version_id AND sv.submission_id = ae.submission_id
+        JOIN submissions s ON s.id = sv.submission_id
         JOIN assignments a ON a.id = s.assignment_id
-        WHERE c.school_id = $1 ${lecturerFilter}`,
+        JOIN classes c ON c.id = a.class_id AND c.id = ae.class_id
+        WHERE c.school_id = $1 ${lecturerFilter}
+          AND ae.school_id = $1 AND sv.school_id = $1 AND s.school_id = $1
+          AND sv.is_latest = true AND s.status <> 'draft'`,
         params
       ),
     ]);
 
-  const toolCounts = new Map();
-  const decisionCounts = new Map();
-  const riskCounts = new Map([
-    ["Thấp (Low)", 0],
-    ["Trung bình (Medium)", 0],
-    ["Cao (High)", 0],
-  ]);
+  const usage = collectUsage({
+    notes: versionsRes.rows,
+    interactions: interactionsRes.rows,
+    extract: extractDeclarationsFromNote,
+  });
+  const riskCounts = new Map();
   const patternCounts = new Map();
-  const assignmentUsageMap = new Map();
-
-  for (const row of interactionsToolRes.rows) {
-    const key = row.ai_tool || "Khác";
-    toolCounts.set(key, (toolCounts.get(key) || 0) + Number(row.count || 0));
-  }
-  for (const row of interactionsDecisionRes.rows) {
-    const key = row.student_decision || "Khác";
-    decisionCounts.set(
-      key,
-      (decisionCounts.get(key) || 0) + Number(row.count || 0)
-    );
-  }
-
-  let declaredSubmissionsCount = 0;
-  let totalScopesCount = 0;
-
-  for (const row of versionsRes.rows) {
-    const { declarations, scopeCount } = extractDeclarationsFromNote(row.note);
-    if (declarations.length === 0) continue;
-
-    declaredSubmissionsCount += 1;
-    totalScopesCount += scopeCount;
-
-    const assignKey = `${row.class_code || "Lớp"} - ${row.assignment_title || "Bài tập"}`;
-    const currentAssign = assignmentUsageMap.get(assignKey) || {
-      assignment_label: assignKey,
-      declaration_count: 0,
-      submission_count: 0,
-    };
-    currentAssign.declaration_count += declarations.length;
-    currentAssign.submission_count += 1;
-    assignmentUsageMap.set(assignKey, currentAssign);
-
-    let notDeclaredInSubmission = 0;
-    for (const decl of declarations) {
-      if (decl.tool) {
-        toolCounts.set(decl.tool, (toolCounts.get(decl.tool) || 0) + 1);
-      } else if (decl.decision) {
-        toolCounts.set(
-          "Chưa chọn công cụ",
-          (toolCounts.get("Chưa chọn công cụ") || 0) + 1
-        );
-      }
-
-      if (decl.decision) {
-        decisionCounts.set(
-          decl.decision,
-          (decisionCounts.get(decl.decision) || 0) + 1
-        );
-        if (decl.decision === "Not Declared") {
-          notDeclaredInSubmission += 1;
-        }
-      }
-    }
-
-    if (notDeclaredInSubmission > 0) {
-      riskCounts.set(
-        "Trung bình (Medium)",
-        (riskCounts.get("Trung bình (Medium)") || 0) + 1
-      );
-      patternCounts.set(
-        "Khai báo thiếu minh bạch",
-        (patternCounts.get("Khai báo thiếu minh bạch") || 0) + 1
-      );
-    } else {
-      riskCounts.set("Thấp (Low)", (riskCounts.get("Thấp (Low)") || 0) + 1);
-      patternCounts.set(
-        "Khai báo AI hợp lệ",
-        (patternCounts.get("Khai báo AI hợp lệ") || 0) + 1
-      );
-    }
-  }
 
   let totalTransparency = 0;
   let countTransparency = 0;
@@ -447,22 +373,18 @@ const getAiUsageStats = async (schoolId, userId, role) => {
   let totalPromptScore = 0;
   let totalReflectionScore = 0;
   let totalDependencyScore = 0;
+  let countPrompt = 0, countReflection = 0, countDependency = 0;
   const rubricCriteriaMap = new Map();
 
   for (const evalRow of aiEvalsRes.rows) {
-    const rLevel = String(evalRow.risk_level || "low").toLowerCase();
-    const riskLabel =
-      rLevel === "high"
-        ? "Cao (High)"
-        : rLevel === "medium"
-        ? "Trung bình (Medium)"
-        : "Thấp (Low)";
-    riskCounts.set(riskLabel, (riskCounts.get(riskLabel) || 0) + 1);
+    const rLevel = String(evalRow.risk_level || "").toLowerCase().replace(/_risk$/, "");
+    const riskLabel = { high: "Cao (High)", medium: "Trung bình (Medium)", low: "Thấp (Low)" }[rLevel];
+    if (riskLabel) riskCounts.set(riskLabel, (riskCounts.get(riskLabel) || 0) + 1);
 
-    const patternKey = evalRow.pattern
-      ? String(evalRow.pattern).replaceAll("_", " ")
-      : "Hậu kiểm AI";
-    patternCounts.set(patternKey, (patternCounts.get(patternKey) || 0) + 1);
+    if (evalRow.pattern) {
+      const patternKey = String(evalRow.pattern).replaceAll("_", " ");
+      patternCounts.set(patternKey, (patternCounts.get(patternKey) || 0) + 1);
+    }
 
     if (evalRow.transparency_score != null) {
       totalTransparency += Number(evalRow.transparency_score);
@@ -472,20 +394,23 @@ const getAiUsageStats = async (schoolId, userId, role) => {
       totalAiScore += Number(evalRow.total_score);
       countAiScore += 1;
     }
-    if (evalRow.prompt_quality_score != null) {
+    if (evalRow.prompt_quality_score != null && Number.isFinite(Number(evalRow.prompt_quality_score))) {
       totalPromptScore += Number(evalRow.prompt_quality_score);
+      countPrompt++;
     }
-    if (evalRow.reflection_quality_score != null) {
+    if (evalRow.reflection_quality_score != null && Number.isFinite(Number(evalRow.reflection_quality_score))) {
       totalReflectionScore += Number(evalRow.reflection_quality_score);
+      countReflection++;
     }
-    if (evalRow.ai_dependency_score != null) {
+    if (evalRow.ai_dependency_score != null && Number.isFinite(Number(evalRow.ai_dependency_score))) {
       totalDependencyScore += Number(evalRow.ai_dependency_score);
+      countDependency++;
     }
 
-    const evalData =
-      typeof evalRow.evaluation_data === "string"
-        ? JSON.parse(evalRow.evaluation_data)
-        : evalRow.evaluation_data;
+    let evalData = evalRow.evaluation_data;
+    if (typeof evalData === "string") {
+      try { evalData = JSON.parse(evalData); } catch { evalData = null; }
+    }
     if (evalData && Array.isArray(evalData.rubrics)) {
       for (const rub of evalData.rubrics) {
         const label =
@@ -503,14 +428,6 @@ const getAiUsageStats = async (schoolId, userId, role) => {
     }
   }
 
-  const tools = Array.from(toolCounts.entries())
-    .map(([ai_tool, count]) => ({ ai_tool, count }))
-    .sort((a, b) => b.count - a.count);
-
-  const decisions = Array.from(decisionCounts.entries())
-    .map(([student_decision, count]) => ({ student_decision, count }))
-    .sort((a, b) => b.count - a.count);
-
   const riskDistribution = Array.from(riskCounts.entries())
     .map(([risk_level, count]) => ({ risk_level, count }))
     .filter((item) => item.count > 0);
@@ -518,10 +435,6 @@ const getAiUsageStats = async (schoolId, userId, role) => {
   const patternDistribution = Array.from(patternCounts.entries())
     .map(([pattern, count]) => ({ pattern, count }))
     .sort((a, b) => b.count - a.count);
-
-  const assignmentBreakdown = Array.from(assignmentUsageMap.values()).sort(
-    (a, b) => b.declaration_count - a.declaration_count
-  );
 
   const rubricBreakdown = Array.from(rubricCriteriaMap.values()).map((item) => ({
     criterion: item.criterion,
@@ -538,13 +451,10 @@ const getAiUsageStats = async (schoolId, userId, role) => {
         : 0,
   }));
 
-  const totalInteractions = tools.reduce((acc, row) => acc + row.count, 0);
   const evalCount = aiEvalsRes.rows.length;
 
   return {
-    totalInteractions,
-    declaredSubmissionsCount,
-    totalScopesCount,
+    ...usage,
     totalEvaluations: evalCount,
     avgTransparencyScore:
       countTransparency > 0
@@ -555,20 +465,13 @@ const getAiUsageStats = async (schoolId, userId, role) => {
         ? Number((totalAiScore / countAiScore).toFixed(2))
         : null,
     avgPromptScore:
-      evalCount > 0 ? Number((totalPromptScore / evalCount).toFixed(2)) : null,
+      countPrompt > 0 ? Number((totalPromptScore / countPrompt).toFixed(2)) : null,
     avgReflectionScore:
-      evalCount > 0
-        ? Number((totalReflectionScore / evalCount).toFixed(2))
-        : null,
+      countReflection > 0 ? Number((totalReflectionScore / countReflection).toFixed(2)) : null,
     avgDependencyScore:
-      evalCount > 0
-        ? Number((totalDependencyScore / evalCount).toFixed(2))
-        : null,
-    tools,
-    decisions,
+      countDependency > 0 ? Number((totalDependencyScore / countDependency).toFixed(2)) : null,
     riskDistribution,
     patternDistribution,
-    assignmentBreakdown,
     rubricBreakdown,
   };
 };
@@ -823,6 +726,7 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
         ae.evaluated_at,
         'AI Evaluation' AS source_type
       FROM ai_evaluations ae
+      JOIN submission_versions sv ON sv.id = ae.submission_version_id AND sv.submission_id = ae.submission_id
       JOIN submissions s ON ae.submission_id = s.id
       JOIN users u ON s.student_id = u.id
       LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -830,6 +734,8 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
       JOIN classes c ON a.class_id = c.id
       JOIN subjects sub ON c.subject_id = sub.id
       WHERE c.school_id = $1 ${lecturerFilter}
+        AND s.school_id = $1 AND sv.school_id = $1 AND ae.school_id = $1
+        AND sv.is_latest = true AND s.status <> 'draft'
       ORDER BY ae.evaluated_at DESC`,
       params
     ),
@@ -844,7 +750,7 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
         sub.name AS subject_name,
         a.title AS assignment_title,
         sv.version_no,
-        sv.note,
+        sv.note, s.no_ai_used,
         COALESCE(sv.submitted_at, s.last_submitted_at, s.submitted_at, s.created_at) AS evaluated_at
       FROM submission_versions sv
       JOIN submissions s ON sv.submission_id = s.id
@@ -854,7 +760,8 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
       JOIN classes c ON a.class_id = c.id
       JOIN subjects sub ON c.subject_id = sub.id
       WHERE c.school_id = $1 ${lecturerFilter}
-        AND sv.is_latest = true AND sv.note IS NOT NULL
+        AND s.school_id = $1 AND sv.school_id = $1
+        AND sv.is_latest = true AND (sv.note IS NOT NULL OR s.no_ai_used = true) AND s.status <> 'draft'
       ORDER BY COALESCE(sv.submitted_at, s.last_submitted_at, s.submitted_at, s.created_at) DESC`,
       params
     ),
@@ -866,14 +773,12 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
   for (const row of declRes.rows) {
     if (evaluatedSubIds.has(row.submission_id)) continue;
     const { declarations, parsed } = extractDeclarationsFromNote(row.note);
-    if (declarations.length === 0) continue;
+    const zeroAi = row.no_ai_used === true || parsed?.no_ai_used === true || parsed?.noAiUsed === true;
+    if (declarations.length === 0 && !zeroAi) continue;
 
-    const tools = [
-      ...new Set(declarations.map((d) => d.tool).filter(Boolean)),
-    ];
-    const decisions = [
-      ...new Set(declarations.map((d) => d.decision).filter(Boolean)),
-    ];
+    const classified = declarations.map(classifyDeclaration);
+    const tools = zeroAi ? [] : [...new Set(classified.map(d => d.tool).filter(Boolean))];
+    const decisions = zeroAi ? [] : [...new Set(classified.filter(d => d.tool).map(d => d.decision).filter(Boolean))];
 
     results.push({
       submission_id: row.submission_id,
@@ -884,14 +789,14 @@ const getAiTransparencyExportData = async (schoolId, userId, role) => {
       subject_code: row.subject_code,
       subject_name: row.subject_name,
       assignment_title: row.assignment_title,
-      pattern: "declared_usage",
-      risk_level: decisions.includes("Not Declared") ? "medium" : "low",
-      transparency_score: decisions.includes("Not Declared") ? 60 : 100,
+      pattern: zeroAi ? "declared_no_ai" : "declared_usage",
+      risk_level: null,
+      transparency_score: null,
       prompt_quality_score: null,
       reflection_quality_score: null,
       ai_dependency_score: null,
       total_score: null,
-      overall_verdict: `Khai báo ${declarations.length} mục AI | Công cụ: ${
+      overall_verdict: zeroAi ? "Sinh viên cam kết không dùng AI; chưa có đánh giá xác minh." : `Khai báo ${declarations.length} mục | Công cụ: ${
         tools.join(", ") || "Chưa chọn"
       } | Quyết định: ${decisions.join(", ") || "Chưa rõ"}`,
       evaluation_data: parsed,
