@@ -949,7 +949,15 @@ ${topicsInstruction}
     guardrailed.recommended_topics = [];
   }
 
-  return sanitizeObjectStrings(guardrailed);
+  const sanitizedAudit = sanitizeObjectStrings(guardrailed);
+  if (parsed?._geminiMeta) {
+    Object.defineProperty(sanitizedAudit, '_geminiMeta', {
+      value: parsed._geminiMeta,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return sanitizedAudit;
 }
 
 /**
@@ -1029,6 +1037,34 @@ async function callGeminiJsonPool({
   };
 
   let lastError = null;
+  let consecutiveRateOrOverload = 0;
+
+  const isRateOrOverloadError = (err) => {
+    const status = err?.status || err?.statusCode || err?.response?.status || err?.code;
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      status === 429 ||
+      status === 503 ||
+      msg.includes('429') ||
+      msg.includes('503') ||
+      msg.includes('resource_exhausted') ||
+      msg.includes('rate limit') ||
+      msg.includes('overloaded') ||
+      msg.includes('unavailable') ||
+      msg.includes('high demand') ||
+      msg.includes('spikes in demand')
+    );
+  };
+
+  const logSwitchReason = (mIdx, currentModel, reason, extra = {}) => {
+    const nextModel = candidateModels[mIdx + 1];
+    if (nextModel) {
+      console.warn(`[${tag}] Switching model: "${currentModel}" -> "${nextModel}"`, {
+        reason,
+        ...extra,
+      });
+    }
+  };
 
   for (
     let mIdx = 0;
@@ -1068,6 +1104,8 @@ async function callGeminiJsonPool({
       );
 
       const startedAt = Date.now();
+      // Chỉ retry 1 lần (maxRetries = 2) trên model đầu tiên; các model fallback chỉ thử 1 lần để tránh cộng dồn thời gian chết.
+      const modelMaxRetries = mIdx === 0 ? 2 : 1;
 
       const response = await callGeminiWithRetry(
         () => currentAi.models.generateContent({
@@ -1075,8 +1113,8 @@ async function callGeminiJsonPool({
           contents: prompt,
           config: generateConfig,
         }),
-        2,
-        800
+        modelMaxRetries,
+        600
       );
 
       const finishReason =
@@ -1088,12 +1126,14 @@ async function callGeminiJsonPool({
         response?.text || ""
       ).trim();
 
+      const durationMs = Date.now() - startedAt;
+
       console.log(`[${tag}] Response metadata:`, {
         model: currentModel,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         finishReason: finishReason || "UNKNOWN",
         promptTokens: usage?.promptTokenCount,
-        thinkingTokens: usage?.thoughtsTokenCount,
+        thoughtsTokenCount: usage?.thoughtsTokenCount,
         outputTokens: usage?.candidatesTokenCount,
         totalTokens: usage?.totalTokenCount,
         responseLength: rawText.length
@@ -1107,10 +1147,12 @@ async function callGeminiJsonPool({
         lastError = new Error(
           `GEMINI_FINISH_REASON_${finishReason}`
         );
+        consecutiveRateOrOverload = 0;
 
         console.warn(
           `[${tag}] Response chưa hoàn chỉnh: ${finishReason}`
         );
+        logSwitchReason(mIdx, currentModel, `FINISH_REASON_${finishReason}`);
 
         continue;
       }
@@ -1119,10 +1161,12 @@ async function callGeminiJsonPool({
         lastError = new Error(
           "GEMINI_EMPTY_RESPONSE"
         );
+        consecutiveRateOrOverload = 0;
 
         console.warn(
           `[${tag}] Gemini trả về nội dung rỗng`
         );
+        logSwitchReason(mIdx, currentModel, 'EMPTY_RESPONSE');
 
         continue;
       }
@@ -1139,6 +1183,7 @@ async function callGeminiJsonPool({
         parsed = JSON.parse(cleanedText);
       } catch (parseErr) {
         lastError = parseErr;
+        consecutiveRateOrOverload = 0;
 
         console.warn(
           `[${tag}] JSON parse failed:`,
@@ -1149,6 +1194,7 @@ async function callGeminiJsonPool({
             errorType: parseErr.name
           }
         );
+        logSwitchReason(mIdx, currentModel, `JSON_PARSE_${parseErr.name}`);
 
         // JSON lỗi thì chuyển sang model kế tiếp.
         continue;
@@ -1162,10 +1208,12 @@ async function callGeminiJsonPool({
         lastError = new Error(
           "GEMINI_INVALID_JSON_OBJECT"
         );
+        consecutiveRateOrOverload = 0;
 
         console.warn(
           `[${tag}] JSON không đúng cấu trúc object`
         );
+        logSwitchReason(mIdx, currentModel, 'INVALID_JSON_OBJECT');
 
         continue;
       }
@@ -1189,11 +1237,13 @@ async function callGeminiJsonPool({
         lastError = new Error(
           "GEMINI_REQUIRED_FIELDS_MISSING"
         );
+        consecutiveRateOrOverload = 0;
 
         console.warn(
           `[${tag}] Thiếu trường bắt buộc:`,
           missingFields
         );
+        logSwitchReason(mIdx, currentModel, 'MISSING_REQUIRED_FIELDS', { missingFields });
 
         continue;
       }
@@ -1201,6 +1251,18 @@ async function callGeminiJsonPool({
       console.log(
         `[${tag}] JSON validation successful: ${currentModel}`
       );
+
+      Object.defineProperty(parsed, '_geminiMeta', {
+        value: {
+          model: currentModel,
+          durationMs,
+          promptTokens: usage?.promptTokenCount ?? null,
+          thoughtsTokenCount: usage?.thoughtsTokenCount ?? null,
+          outputTokens: usage?.candidatesTokenCount ?? null,
+        },
+        enumerable: false,
+        configurable: true,
+      });
 
       return parsed;
 
@@ -1210,16 +1272,34 @@ async function callGeminiJsonPool({
       const status =
         err?.status ||
         err?.statusCode ||
+        err?.response?.status ||
         err?.code ||
         "UNKNOWN";
+
+      const isTransient429Or503 = isRateOrOverloadError(err);
+      if (isTransient429Or503) {
+        consecutiveRateOrOverload += 1;
+      } else {
+        consecutiveRateOrOverload = 0;
+      }
 
       console.warn(
         `[${tag}] Model "${currentModel}" failed`,
         {
           status,
-          errorType: err?.name || "Error"
+          errorType: err?.name || "Error",
+          transient429Or503: isTransient429Or503,
         }
       );
+
+      if (consecutiveRateOrOverload >= 2) {
+        console.warn(
+          `[${tag}] Aborting remaining models after ${consecutiveRateOrOverload} consecutive 429/503 failures (lastModel: "${currentModel}", status: ${status})`
+        );
+        break;
+      }
+
+      logSwitchReason(mIdx, currentModel, isTransient429Or503 ? `TRANSIENT_${status}` : `ERROR_${status}`, { status });
     }
   }
 
@@ -1306,7 +1386,7 @@ ${sourceCode || 'Không có mã nguồn.'}`;
     questions = Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3) : [];
   }
 
-  return sanitizeObjectStrings(questions.map((q, idx) => ({
+  const sanitizedViva = sanitizeObjectStrings(questions.map((q, idx) => ({
     id: q.id || idx + 1,
     rubric_criterion: q.rubric_criterion || 'IMPLEMENTATION_QUALITY',
     target_file: q.target_file || 'SourceCode',
@@ -1316,6 +1396,14 @@ ${sourceCode || 'Không có mã nguồn.'}`;
     expected_answer_criteria: q.expected_answer_criteria || q.expected_answer_key || '',
     expected_answer_key: q.expected_answer_criteria || q.expected_answer_key || '',
   })));
+  if (parsed?._geminiMeta) {
+    Object.defineProperty(sanitizedViva, '_geminiMeta', {
+      value: parsed._geminiMeta,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return sanitizedViva;
 }
 
 /**
