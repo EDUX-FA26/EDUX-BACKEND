@@ -259,7 +259,7 @@ const TodosRepository = {
 
   /** Ngày học của chính sinh viên này (kèm môn / chủ đề) — tham chiếu, không sao chép. */
   async findPlanDayForUser(userId, planDayId, schoolId = null) {
-    const schoolFilter = schoolId ? ` AND sp.school_id = $3` : '';
+    const schoolFilter = schoolId ? ` AND COALESCE(sp.school_id, sj.school_id) = $3` : '';
     const params = schoolId ? [planDayId, userId, schoolId] : [planDayId, userId];
     const { rows } = await pool.query(
       `SELECT spd.id, spd.day_number, spd.topic_id, spd.activity, spd.duration_minutes,
@@ -268,6 +268,7 @@ const TodosRepository = {
               tp.name AS topic_name
        FROM study_plan_days spd
        JOIN study_plans sp ON sp.id = spd.plan_id
+       JOIN subjects sj ON sj.id = sp.subject_id
        JOIN topics tp ON tp.id = spd.topic_id
        WHERE spd.id = $1 AND sp.student_id = $2${schoolFilter}`,
       params
@@ -275,7 +276,7 @@ const TodosRepository = {
     return rows[0] || null;
   },
 
-  /** Các ngày học CHƯA nộp bài trong kế hoạch gần nhất, kèm Todo đã tạo (nếu có). */
+  /** Các ngày học CHƯA nộp bài trong kế hoạch MỚI NHẤT của từng môn, kèm Todo đã tạo (nếu có). */
   async listPlanSuggestions(userId, subjectId, schoolId = null) {
     const params = [userId];
     let subjectSql = '';
@@ -286,34 +287,40 @@ const TodosRepository = {
     let schoolSql = '';
     if (schoolId) {
       params.push(schoolId);
-      schoolSql = `AND sp.school_id = $${params.length}`;
+      schoolSql = `AND COALESCE(sp.school_id, sj.school_id) = $${params.length}`;
     }
 
     const { rows } = await pool.query(
-      `SELECT spd.id AS plan_day_id, spd.day_number, spd.activity, spd.duration_minutes,
+      `WITH latest_plans AS (
+         SELECT DISTINCT ON (sp.subject_id)
+                sp.id, sp.student_id, sp.subject_id, sp.starts_on,
+                sj.name AS subject_name, sj.code AS subject_code
+         FROM study_plans sp
+         JOIN subjects sj ON sj.id = sp.subject_id
+         WHERE sp.student_id = $1
+           ${subjectSql}
+           ${schoolSql}
+         ORDER BY sp.subject_id, sp.created_at DESC
+       )
+       SELECT spd.id AS plan_day_id, spd.day_number, spd.activity, spd.duration_minutes,
               spd.target_questions, spd.reason, spd.content_status,
-              (sp.starts_on + (spd.day_number - 1)) AS study_date,
-              sp.subject_id, sj.name AS subject_name, sj.code AS subject_code,
+              (lp.starts_on + (spd.day_number - 1)) AS study_date,
+              lp.subject_id, lp.subject_name, lp.subject_code,
               tp.id AS topic_id, tp.name AS topic_name,
               td.id AS todo_id, td.status AS todo_status
-       FROM study_plans sp
-       JOIN study_plan_days spd ON spd.plan_id = sp.id
+       FROM latest_plans lp
+       JOIN study_plan_days spd ON spd.plan_id = lp.id
        JOIN topics tp ON tp.id = spd.topic_id
-       JOIN subjects sj ON sj.id = sp.subject_id
        LEFT JOIN todos td
-         ON td.user_id = sp.student_id
+         ON td.user_id = lp.student_id
         AND td.study_plan_day_id = spd.id
         AND td.source_type = 'STUDY_PLANNER'
-       WHERE sp.student_id = $1
-         AND sp.starts_on >= ${TODAY} - 6
-         AND NOT EXISTS (
-           SELECT 1 FROM study_plan_day_submissions s
-           WHERE s.plan_day_id = spd.id AND s.student_id = sp.student_id
-         )
-         ${subjectSql}
-         ${schoolSql}
-       ORDER BY study_date ASC, sj.name ASC
-       LIMIT 30`,
+       WHERE NOT EXISTS (
+         SELECT 1 FROM study_plan_day_submissions s
+         WHERE s.plan_day_id = spd.id AND s.student_id = lp.student_id
+       )
+       ORDER BY study_date ASC, lp.subject_name ASC, spd.day_number ASC
+       LIMIT 35`,
       params
     );
     return rows;

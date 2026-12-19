@@ -64,6 +64,8 @@ const schemas = {
   }),
 
   historyQuery: z.object({
+    status: z.enum(['COMPLETED', 'CANCELLED']).optional(),
+    timeframe: z.enum(['today', 'last_7_days', 'last_30_days', 'this_semester', 'all_time']).optional(),
     todoId: z.string().uuid().optional(),
     from: dateStr.optional(),
     to: dateStr.optional(),

@@ -32,8 +32,8 @@ async function mutateSession(userId, id, now, fn) {
     const settled = Timer.settle(row, now);
     const next = (await fn(settled, client)) || settled;
 
-    await Repo.persist(client, next);
-    const fresh = await Repo.findById(client, id, userId);
+    const fresh = await Repo.persist(client, next);
+    fresh.todo_title = next.todo_title;
 
     await client.query('COMMIT');
     return fresh;
@@ -49,6 +49,7 @@ async function assertTodoLinkable(client, userId, todoId) {
   const todo = await Repo.findLinkableTodo(client, todoId, userId);
   if (!todo) throw new AppError('TODO_NOT_FOUND', 404);
   if (todo.status === 'COMPLETED') throw new AppError('TODO_ALREADY_COMPLETED', 409);
+  return todo;
 }
 
 function rowToPreferences(row) {
@@ -80,7 +81,17 @@ function rowToPreferences(row) {
 const FocusService = {
   // Nhóm A — Focus Session
   async start(userId, input, now = new Date()) {
-    const prefs = rowToPreferences(await Repo.getPreferences(userId));
+    // Chỉ query preferences khi client không truyền đủ cấu hình Pomodoro
+    const needsPrefs =
+      input.focusMinutes === undefined ||
+      input.shortBreakMinutes === undefined ||
+      input.longBreakMinutes === undefined ||
+      input.longBreakEvery === undefined;
+
+    const prefs = needsPrefs
+      ? rowToPreferences(await Repo.getPreferences(userId))
+      : DEFAULT_PREFERENCES;
+
     const config = {
       timerMode: input.timerMode || 'pomodoro',
       focusMinutes: input.focusMinutes ?? prefs.focusMinutes,
@@ -89,25 +100,22 @@ const FocusService = {
       longBreakEvery: input.longBreakEvery ?? prefs.longBreakEvery,
     };
 
-    const client = await pool.connect();
-    let sessionId;
+    let todoTitle;
+    if (input.todoId) {
+      const todo = await assertTodoLinkable(null, userId, input.todoId);
+      todoTitle = todo.title;
+    }
+
+    let row;
     try {
-      await client.query('BEGIN');
-
-      if (input.todoId) await assertTodoLinkable(client, userId, input.todoId);
-
-      sessionId = await Repo.insert(client, {
+      row = await Repo.insert(null, {
         userId,
         todoId: input.todoId || null,
         note: input.note,
         now,
         ...config,
       });
-
-      await client.query('COMMIT');
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => {});
-
       // Chỉ cho phép 1 phiên hoạt động / người dùng (unique index ở mức DB).
       // Trả lại phiên hiện có để client (kể cả khi retry do mạng) đồng bộ lại.
       if (error.code === '23505' && error.constraint === 'uq_focus_sessions_one_active') {
@@ -115,11 +123,9 @@ const FocusService = {
         throw new AppError('ACTIVE_SESSION_EXISTS', 409, current);
       }
       throw error;
-    } finally {
-      client.release();
     }
 
-    const row = await Repo.findById(null, sessionId, userId);
+    if (todoTitle !== undefined) row.todo_title = todoTitle;
     return viewOf(row, now);
   },
 
@@ -127,6 +133,12 @@ const FocusService = {
   async getCurrent(userId, now = new Date()) {
     const active = await Repo.findActive(userId);
     if (!active) return null;
+
+    // Nếu pha chưa hết giờ thì trả về ngay, tránh lock + UPDATE DB thừa
+    const settled = Timer.settle(active, now);
+    if (settled.phase_seq === active.phase_seq && settled.status === active.status) {
+      return viewOf(active, now);
+    }
 
     try {
       const row = await mutateSession(userId, active.id, now, async () => null);
@@ -143,6 +155,11 @@ const FocusService = {
     if (!row) throw new AppError('SESSION_NOT_FOUND', 404);
 
     if (isEnded(row)) return viewOf(row, now);
+
+    const settledCheck = Timer.settle(row, now);
+    if (settledCheck.phase_seq === row.phase_seq && settledCheck.status === row.status) {
+      return viewOf(row, now);
+    }
 
     const settled = await mutateSession(userId, id, now, async () => null);
     return viewOf(settled, now);
@@ -200,8 +217,14 @@ const FocusService = {
       }
 
       if (body.todoId !== undefined) {
-        if (body.todoId) await assertTodoLinkable(client, userId, body.todoId);
-        next.todo_id = body.todoId;
+        if (body.todoId) {
+          const todo = await assertTodoLinkable(client, userId, body.todoId);
+          next.todo_id = body.todoId;
+          next.todo_title = todo.title;
+        } else {
+          next.todo_id = null;
+          next.todo_title = null;
+        }
       }
 
       if (body.resetPhase) next = { ...Timer.resetPhase(next, now), note: next.note, todo_id: next.todo_id };
@@ -225,11 +248,22 @@ const FocusService = {
   },
 
   async history(userId, query, now = new Date()) {
+    let from = query.from;
+    let to = query.to;
+    if (query.timeframe && !from && !to) {
+      const bounds = await Repo.resolveTimeframeDates(query.timeframe);
+      from = bounds.startDate || undefined;
+      to = bounds.endDate || undefined;
+    }
+    const statuses = query.status
+      ? [query.status]
+      : [Timer.STATUS.COMPLETED, Timer.STATUS.CANCELLED];
+
     const { rows, pagination } = await Repo.list(userId, {
-      statuses: [Timer.STATUS.COMPLETED, Timer.STATUS.CANCELLED],
+      statuses,
       todoId: query.todoId,
-      from: query.from,
-      to: query.to,
+      from,
+      to,
       page: query.page,
       limit: query.limit,
     });
@@ -249,72 +283,244 @@ const FocusService = {
   todosStats: (userId, query) => Repo.statsTodos(userId, query),
 
   async insights(userId, query) {
-    const overview = await Repo.statsOverview(userId, query);
-    const distribution = await Repo.statsDistribution(userId, query);
+    const [overview, distribution, openTodos] = await Promise.all([
+      Repo.statsOverview(userId, query),
+      Repo.statsDistribution(userId, query),
+      Repo.findOpenTodosForInsights(userId, 3).catch(() => []),
+    ]);
+
     const m = overview.metrics;
+    const comp = overview.comparison;
+
+    // Định dạng thời gian tự nhiên tiếng Việt (tránh lỗi "0.0 giờ")
+    const formatDurationVN = (sec) => {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const h = Math.floor(s / 3600);
+      const mins = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      if (h > 0) return mins > 0 ? `${h} giờ ${mins} phút` : `${h} giờ`;
+      if (mins > 0) return rem > 0 && mins < 10 ? `${mins} phút ${rem} giây` : `${mins} phút`;
+      return `${rem} giây`;
+    };
+
+    // Tính Điểm Tập Trung (Focus Score 0–100) theo 3 trụ cột
+    const completionRatio = m.totalSessions > 0 ? m.completedSessions / m.totalSessions : 0;
+    const depthRatio = Math.min(1, (m.averageSessionSeconds || 0) / 1500); // 25 phút = 100%
+    const focusQuality = m.totalSessions > 0
+      ? Math.round((completionRatio * 0.6 + depthRatio * 0.4) * 100)
+      : 0;
+    const consistency = m.totalSessions > 0
+      ? Math.min(100, m.currentStreak * 20 + Math.min(20, m.completedSessions * 5))
+      : 0;
+    const goalAlignment = m.totalLinkedTodos > 0
+      ? Math.min(100, 40 + Math.round((m.todoCompletionRate || 0) * 0.6))
+      : 0;
+    const overallScore = m.totalSessions > 0
+      ? Math.round(focusQuality * 0.5 + consistency * 0.3 + goalAlignment * 0.2)
+      : 0;
+
+    const focusScore = {
+      overall: overallScore,
+      pillars: [
+        { key: 'focusQuality', label: 'Độ tập trung', score: focusQuality },
+        { key: 'consistency', label: 'Độ đều đặn', score: consistency },
+        { key: 'goalAlignment', label: 'Gắn mục tiêu', score: goalAlignment },
+      ],
+    };
+
+    // Xác định danh hiệu nhịp học (Persona)
+    const peakSlotKey = distribution.peakSlot?.slot || null;
+    const persona =
+      m.totalSessions === 0
+        ? 'Người khởi hành'
+        : overallScore >= 80 && m.pomodoros >= 4
+          ? 'Bậc thầy tập trung'
+          : m.currentStreak >= 5
+            ? 'Chiến binh bền bỉ'
+            : m.averageSessionSeconds > 0 && m.averageSessionSeconds < 300
+              ? 'Người đang làm nóng'
+              : peakSlotKey === 'morning'
+                ? 'Chim sớm năng suất'
+                : peakSlotKey === 'afternoon'
+                  ? 'Tia chớp buổi chiều'
+                  : peakSlotKey === 'evening'
+                    ? 'Chiến sĩ buổi tối'
+                    : peakSlotKey === 'night'
+                      ? 'Cú đêm tập trung'
+                      : 'Người xây thói quen';
+
+    // Đề xuất phiên học tiếp theo có thể bấm chạy 1 chạm
+    const primaryTodo = openTodos[0] || null;
+    const suggestedMinutes =
+      m.totalSessions === 0 || m.averageSessionSeconds < 600 || m.cancelledSessions > m.completedSessions
+        ? 15
+        : m.averageSessionSeconds >= 1800
+          ? 30
+          : 25;
+
+    const defaultSessionReason = primaryTodo
+      ? `Tập trung ${suggestedMinutes} phút để xử lý gọn nhiệm vụ "${primaryTodo.title}".`
+      : m.averageSessionSeconds < 600
+        ? `Bắt đầu với phiên ngắn ${suggestedMinutes} phút giúp dễ vào guồng và hoàn thành trọn vẹn 1 Pomodoro.`
+        : `Duy trì nhịp học ổn định với phiên Pomodoro ${suggestedMinutes} phút.`;
+
+    const suggestedSession = {
+      title: primaryTodo ? primaryTodo.title : 'Phiên tập trung bứt phá',
+      mode: 'pomodoro',
+      focusMinutes: suggestedMinutes,
+      todoId: primaryTodo?.id || null,
+      reason: defaultSessionReason,
+    };
 
     if (m.totalSessions === 0) {
       return {
-        headline: 'Bắt đầu hành trình tập trung của bạn!',
+        headline: primaryTodo
+          ? `Khởi động ngay với "${primaryTodo.title}" để mở đầu chuỗi tập trung!`
+          : 'Bắt đầu hành trình tập trung của bạn cùng EduX!',
+        persona,
+        focusScore,
         highlights: [
           'Bạn chưa có phiên học tập nào được ghi nhận trong khoảng thời gian này.',
-          'Hãy chọn chế độ Pomodoro hoặc Stopwatch để khởi động phiên học đầu tiên.',
+          primaryTodo
+            ? `Nhiệm vụ đang chờ ưu tiên: "${primaryTodo.title}".`
+            : 'Chế độ Pomodoro 15–25 phút là cách nhanh nhất để tạo đà tập trung.',
         ],
-        recommendation: 'Đặt mục tiêu 1 đến 2 phiên Pomodoro 25 phút mỗi ngày để tạo nhịp học tập bền vững.',
+        improvements: [
+          'Đặt mục tiêu hoàn thành tối thiểu 1 phiên tập trung trọn vẹn hôm nay.',
+          'Gắn nhiệm vụ từ To-Do-List trước khi bấm bắt đầu để hệ thống đo hiệu suất.',
+        ],
+        recommendation: primaryTodo
+          ? `Bấm chạy ngay phiên 15 phút gắn với "${primaryTodo.title}" để phá vỡ sức ỳ ban đầu.`
+          : 'Đặt mục tiêu 1 đến 2 phiên Pomodoro 15–25 phút mỗi ngày để tạo nhịp học bền vững.',
+        suggestedSession,
         isAiGenerated: false,
       };
     }
 
-    const focusHours = (m.totalFocusSeconds / 3600).toFixed(1);
+    const durationText = formatDurationVN(m.totalFocusSeconds);
+    const avgText = formatDurationVN(m.averageSessionSeconds);
     const peakText = distribution.peakSlot ? distribution.peakSlot.label : 'chưa xác định';
-    const compText = overview.comparison.diffPercent > 0
-      ? `Tăng ${overview.comparison.diffPercent}% so với chu kỳ trước`
-      : overview.comparison.diffPercent < 0
-      ? `Giảm ${Math.abs(overview.comparison.diffPercent)}% so với chu kỳ trước`
-      : 'Tương đương chu kỳ trước';
+
+    // Tránh hiển thị % tăng trưởng ảo kiểu "+1771%" khi kỳ trước dưới 5 phút
+    let compText = 'tích lũy toàn thời gian';
+    if (comp.diffPercent != null) {
+      if ((comp.prevFocusSeconds || 0) < 300) {
+        compText = m.totalFocusSeconds > (comp.prevFocusSeconds || 0)
+          ? 'cải thiện tích cực so với chu kỳ trước'
+          : 'tương đương chu kỳ trước';
+      } else if (comp.diffPercent > 0) {
+        compText = `tăng ${comp.diffPercent}% so với chu kỳ trước`;
+      } else if (comp.diffPercent < 0) {
+        compText = `giảm ${Math.abs(comp.diffPercent)}% so với chu kỳ trước`;
+      } else {
+        compText = 'ổn định so với chu kỳ trước';
+      }
+    }
+
+    // Chẩn đoán các điểm cần khắc phục thực tế
+    const improvements = [];
+    if (m.averageSessionSeconds < 300) {
+      improvements.push(
+        `Thời lượng trung bình mỗi phiên còn ngắn (${avgText}) — thử chạy trọn 1 phiên 15 phút không dừng giữa chừng.`
+      );
+    }
+    if (m.cancelledSessions > 0 && m.cancelledSessions >= m.completedSessions) {
+      improvements.push(
+        `Tỷ lệ bỏ dở còn cao (${m.cancelledSessions}/${m.totalSessions} phiên) — hãy chia nhỏ bài học và tắt thông báo gây xao nhãng.`
+      );
+    }
+    if (m.totalLinkedTodos === 0) {
+      improvements.push(
+        primaryTodo
+          ? `Bạn chưa gắn To-Do vào phiên học — hãy gắn ngay "${primaryTodo.title}" để theo dõi tiến độ từng việc.`
+          : 'Chưa có phiên nào gắn với To-Do-List — chọn 1 mục tiêu cụ thể trước khi học giúp tăng tập trung rõ rệt.'
+      );
+    }
+    if (m.pomodoros === 0) {
+      improvements.push(
+        'Chưa chốt được chu kỳ Pomodoro trọn vẹn nào — hoàn thành 1 phiên 15–25 phút sẽ giúp bạn cảm nhận rõ nhịp học sâu.'
+      );
+    }
+    if (improvements.length === 0) {
+      improvements.push(
+        `Thử nâng nhẹ độ sâu phiên học lên ${suggestedMinutes} phút vào khung giờ vàng (${peakText}) để tối đa hóa hiệu suất.`
+      );
+    }
 
     const fallback = {
       headline: m.currentStreak >= 3
-        ? `Phong độ tuyệt vời! Bạn đang duy trì chuỗi ${m.currentStreak} ngày tập trung liên tục.`
-        : `Bạn đã tích lũy ${focusHours} giờ học tập trung chất lượng.`,
+        ? `Phong độ rất tốt! Bạn đang giữ chuỗi ${m.currentStreak} ngày tập trung liên tục.`
+        : m.totalFocusSeconds >= 1800
+          ? `Bạn đã tích lũy ${durationText} tập trung chất lượng với ${m.completedSessions} phiên hoàn thành.`
+          : `Bước khởi đầu tốt với ${durationText} tập trung — hãy chinh phục trọn 1 phiên ${suggestedMinutes} phút ngay!`,
+      persona,
+      focusScore,
       highlights: [
-        `Tổng thời gian học thực tế đạt ${focusHours} giờ với ${m.completedSessions} phiên hoàn thành (${compText}).`,
-        `Thời điểm bạn học tập trung nhất là ${peakText}.`,
-        m.todoCompletionRate > 0
-          ? `Tỷ lệ hoàn thành nhiệm vụ gắn với phiên học đạt ${m.todoCompletionRate}%.`
-          : 'Gắn nhiệm vụ từ To-Do-List vào phiên học sẽ giúp bạn nâng cao hiệu suất rõ rệt.',
+        `Đạt ${durationText} tập trung thực tế qua ${m.completedSessions}/${m.totalSessions} phiên hoàn thành (${compText}).`,
+        distribution.peakSlot
+          ? `Khung giờ tập trung hiệu quả nhất là ${peakText} (${distribution.peakSlot.percentage}% thời lượng).`
+          : 'Bạn đã bắt đầu hình thành thói quen mở phòng học tập trung.',
+        m.totalLinkedTodos > 0
+          ? `Tỷ lệ hoàn thành nhiệm vụ gắn phiên đạt ${m.todoCompletionRate}% (${m.completedLinkedTodos}/${m.totalLinkedTodos} việc).`
+          : `Kỷ lục phiên dài nhất đạt ${formatDurationVN(m.longestSessionSeconds)}.`,
       ],
-      recommendation: m.cancelledSessions > m.completedSessions
-        ? 'Bạn đang có tỷ lệ bỏ dở phiên khá cao. Hãy thử chia nhỏ thời gian học xuống 15-20 phút mỗi phiên để duy trì năng lượng.'
-        : `Hãy tiếp tục duy trì việc học vào khung giờ vàng (${peakText}) để đạt hiệu quả cao nhất.`,
+      improvements: improvements.slice(0, 3),
+      recommendation: primaryTodo
+        ? `Bạn đang có nhiệm vụ "${primaryTodo.title}" chưa xong — hãy chạy ngay 1 phiên ${suggestedMinutes} phút vào khung ${peakText} để giải quyết dứt điểm.`
+        : m.averageSessionSeconds < 300
+          ? `Hãy thử phiên Pomodoro ngắn ${suggestedMinutes} phút để vượt qua giai đoạn khởi động và hoàn thành trọn vẹn chu kỳ đầu tiên.`
+          : `Tiếp tục duy trì lịch học đều đặn vào khung giờ vàng (${peakText}) để nâng Điểm Tập Trung vượt mốc 80.`,
+      suggestedSession,
       isAiGenerated: false,
     };
 
     try {
       if (!process.env.GEMINI_API_KEY) return fallback;
 
-      const prompt = `Bạn là cố vấn học tập thông minh Edutrack. Dựa trên số liệu học tập thực tế của sinh viên:
-- Tổng thời gian tập trung: ${focusHours} giờ (${m.completedSessions} phiên hoàn thành, ${m.cancelledSessions} phiên bỏ dở).
-- Chuỗi học liên tục (streak): ${m.currentStreak} ngày (kỷ lục: ${m.longestStreak} ngày).
-- Tăng trưởng so với kỳ trước: ${compText}.
-- Khung giờ học hiệu quả nhất: ${peakText}.
-- Tỷ lệ hoàn thành Todo gắn phiên: ${m.todoCompletionRate}%.
+      const openTodoListText = openTodos.length > 0
+        ? openTodos.map((t, i) => `${i + 1}. "${t.title}" (ưu tiên: ${t.priority})`).join('\n')
+        : 'Không có nhiệm vụ đang mở';
 
-Hãy đưa ra nhận xét ngắn gọn, thực tế và mang tính động viên bằng tiếng Việt dưới định dạng JSON duy nhất (không bọc markdown):
+      const prompt = `Bạn là Trợ lý Học tập AI của nền tảng EduX. Dựa trên số liệu thực tế của sinh viên:
+- Tổng thời gian tập trung: ${durationText} (${m.completedSessions} phiên hoàn thành, ${m.cancelledSessions} phiên bỏ dở, trung bình ${avgText}/phiên, dài nhất ${formatDurationVN(m.longestSessionSeconds)}).
+- Số Pomodoro hoàn thành trọn vẹn: ${m.pomodoros}.
+- Chuỗi học liên tục (streak): ${m.currentStreak} ngày (kỷ lục: ${m.longestStreak} ngày).
+- Xu hướng so với kỳ trước: ${compText}.
+- Khung giờ vàng: ${peakText}.
+- Nhiệm vụ gắn phiên: ${m.completedLinkedTodos}/${m.totalLinkedTodos} hoàn thành (${m.todoCompletionRate}%).
+- Điểm Tập Trung tổng hợp: ${overallScore}/100.
+- Nhiệm vụ đang mở trong To-Do-List:
+${openTodoListText}
+
+Yêu cầu:
+- Dùng đúng đơn vị thời gian tự nhiên tiếng Việt (tuyệt đối KHÔNG viết "0.0 giờ" hay "% tăng trưởng ảo").
+- Đề cập trực tiếp tên nhiệm vụ đang mở nếu có để lời khuyên thật cá nhân hóa.
+- Trả về DUY NHẤT một JSON hợp lệ (không bọc markdown):
 {
-  "headline": "1 câu tóm tắt truyền cảm hứng",
-  "highlights": ["điểm nổi bật 1", "điểm nổi bật 2"],
-  "recommendation": "1 lời khuyên cụ thể, hành động được ngay"
+  "headline": "1 câu nhận xét truyền cảm hứng, ngắn gọn, tự nhiên",
+  "highlights": ["2 đến 3 điểm sáng ngắn gọn dựa trên số liệu thật"],
+  "improvements": ["2 điểm cần khắc phục cụ thể, thực tế"],
+  "recommendation": "1 lời khuyên hành động được ngay lúc này",
+  "sessionReason": "1 câu ngắn giải thích vì sao nên chạy phiên ${suggestedMinutes} phút tiếp theo"
 }`;
 
       const aiText = await askGemini(prompt);
       const cleanJson = aiText.replace(/```json/g, '').replace(/```/g, '').trim();
       const parsed = JSON.parse(cleanJson);
-      if (parsed.headline && parsed.highlights && parsed.recommendation) {
+      if (parsed.headline && Array.isArray(parsed.highlights) && parsed.recommendation) {
         return {
           headline: parsed.headline,
-          highlights: parsed.highlights,
+          persona,
+          focusScore,
+          highlights: parsed.highlights.slice(0, 3),
+          improvements: Array.isArray(parsed.improvements) && parsed.improvements.length > 0
+            ? parsed.improvements.slice(0, 3)
+            : fallback.improvements,
           recommendation: parsed.recommendation,
+          suggestedSession: {
+            ...suggestedSession,
+            reason: parsed.sessionReason || suggestedSession.reason,
+          },
           isAiGenerated: true,
         };
       }
