@@ -71,11 +71,13 @@ const AiChatRepository = {
                AND fd.school_id = $2::uuid
              ORDER BY ft.submitted_at DESC NULLS LAST LIMIT 20`, [userId, schoolId]),
       query(`SELECT COUNT(*)::int AS total_reviews,
-                    COUNT(*) FILTER (WHERE result IN ('again', 'hard'))::int AS needs_review,
-                    COUNT(*) FILTER (WHERE result IN ('good', 'easy'))::int AS mastered
+                    COUNT(*) FILTER (WHERE fr.result IN ('again', 'hard'))::int AS needs_review,
+                    COUNT(*) FILTER (WHERE fr.result IN ('good', 'easy'))::int AS mastered
              FROM flashcard_reviews fr
-             JOIN flashcard_decks fd ON fd.id = fr.deck_id
+             JOIN flashcards fc ON fc.id = fr.flashcard_id AND fc.school_id = $2::uuid
+             JOIN flashcard_decks fd ON fd.id = fc.deck_id
              WHERE fr.user_id = $1
+               AND fr.school_id = $2::uuid
                AND fd.school_id = $2::uuid`, [userId, schoolId]),
       query(`SELECT s.name AS subject_name, COUNT(*)::int AS activity_count,
                     MAX(ssa.activity_date) AS last_activity_date
