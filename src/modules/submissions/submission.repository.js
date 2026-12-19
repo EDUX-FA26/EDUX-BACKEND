@@ -240,7 +240,12 @@ const SubmissionRepository = {
         ae.viva_questions as ai_viva_questions,
         ae.total_score as ai_total_score,
         ae.overall_verdict as ai_overall_verdict,
-        ae.evaluated_at as ai_evaluated_at
+        ae.evaluated_at as ai_evaluated_at,
+        ae.submission_version_id as ai_submission_version_id,
+        lv.latest_ver_id as active_version_id,
+        lv.latest_ver_id as latest_version_id,
+        lv.latest_note as latest_note,
+        lv.latest_files as latest_files
       FROM submissions s
       JOIN users u ON s.student_id = u.id
       LEFT JOIN user_profiles up ON u.id = up.user_id
@@ -258,14 +263,14 @@ const SubmissionRepository = {
         LIMIT 1
       ) g ON TRUE
       LEFT JOIN LATERAL (
-        SELECT id as latest_ver_id
+        SELECT id as latest_ver_id, note as latest_note, files as latest_files
         FROM submission_versions
         WHERE submission_id = s.id AND school_id = s.school_id
         ORDER BY is_latest DESC, version_no DESC, submitted_at DESC
         LIMIT 1
       ) lv ON TRUE
       LEFT JOIN LATERAL (
-        SELECT id, evaluation_data, rubric_scores, viva_questions, total_score, overall_verdict, evaluated_at
+        SELECT id, submission_version_id, evaluation_data, rubric_scores, viva_questions, total_score, overall_verdict, evaluated_at
         FROM ai_evaluations
         WHERE submission_id = s.id AND school_id = s.school_id
           AND (lv.latest_ver_id IS NULL OR submission_version_id = lv.latest_ver_id)
@@ -316,7 +321,7 @@ const SubmissionRepository = {
     if (!includeHistory) {
       versionQuery += ` AND is_latest = TRUE`;
     }
-    versionQuery += ` ORDER BY version_no DESC`;
+    versionQuery += ` ORDER BY is_latest DESC, version_no DESC, submitted_at DESC`;
 
     const { rows: versionRows } = await pool.query(versionQuery, [id, schoolId]);
 
