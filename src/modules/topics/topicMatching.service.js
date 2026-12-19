@@ -1,4 +1,5 @@
 const { askGemini } = require('../../config/gemini.config');
+const { isAiEnabled, getProvider, getOllamaConfig } = require('../../config/ai.config');
 
 /**
  * Loại bỏ dấu tiếng Việt để so sánh ngữ âm/ký tự không dấu
@@ -341,7 +342,7 @@ const TopicMatchingService = {
     // ─────────────────────────────────────────────────────────────
     const needsSemantic =
       useAI &&
-      Boolean(process.env.GEMINI_API_KEY) &&
+      isAiEnabled() &&
       (!fuzzyCandidates.length || fuzzyCandidates[0].score < 0.60) &&
       Boolean(question && question.trim().length >= 8);
 
@@ -430,13 +431,20 @@ QUY TẮC BẮT BUỘC:
   "reason": "Giải thích ngắn gọn 1 câu lý do câu hỏi thuộc chủ đề này"
 }`;
 
-    // Bọc promise timeout 3.5 giây để không làm chậm request của Lecturer
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('AI_TIMEOUT')), 3500)
-    );
-
-    const callPromise = askGemini(prompt);
-    const rawRes = await Promise.race([callPromise, timeoutPromise]);
+    const schema = { type: 'object', required: ['topicId', 'reason'], properties: {
+      topicId: { type: ['string', 'null'] }, reason: { type: 'string' }
+    } };
+    let rawRes;
+    if (getProvider() === 'ollama') {
+      rawRes = await askGemini(prompt, { schema, timeoutMs: getOllamaConfig().timeoutMs, maxOutputTokens: 256 });
+    } else {
+      let timer;
+      try {
+        rawRes = await Promise.race([askGemini(prompt), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('AI_TIMEOUT')), 3500);
+        })]);
+      } finally { clearTimeout(timer); }
+    }
 
     let parsed = null;
     try {
@@ -470,3 +478,4 @@ QUY TẮC BẮT BUỘC:
 };
 
 module.exports = TopicMatchingService;
+

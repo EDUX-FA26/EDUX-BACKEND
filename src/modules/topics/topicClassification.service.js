@@ -7,7 +7,7 @@ const {
 
 const Repository = require('./topicClassification.repository');
 const TopicsRepository = require('./topics.repository');
-const { askGemini } = require('../../config/gemini.config');
+const { askAI } = require('../../config/gemini.config');
 
 function makeError(message, status) {
     const error = new Error(message);
@@ -143,10 +143,13 @@ ${input}
 `;
 
         let parsed;
+        let aiResult;
 
         try {
-            const response = await askGemini(prompt);
-            parsed = parseGeminiResponse(response);
+            aiResult = await askAI(prompt, { schema: { type: 'object', required: ['topicId', 'confidence', 'explanation'], properties: {
+                topicId: { type: ['string', 'null'] }, confidence: { type: 'number', minimum: 0, maximum: 1 }, explanation: { type: 'string' }
+            } } });
+            parsed = parseGeminiResponse(aiResult.text);
         } catch {
             throw makeError('AI_CLASSIFICATION_FAILED', 502);
         }
@@ -185,7 +188,7 @@ ${input}
             flashcardId,
             contentHash,
             status: 'needs_review',
-            model: process.env.GEMINI_MODEL,
+            model: aiResult.model,
             confidence: parsed.confidence,
             result: classification
         });
@@ -200,3 +203,4 @@ ${input}
 };
 
 module.exports = TopicClassificationService;
+

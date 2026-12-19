@@ -257,7 +257,24 @@ async function generateValidatedQuestions(
         );
 
         const response = await geminiConfig.askGemini(
-            prompt + feedback
+            prompt + feedback,
+            { schema: {
+                type: 'object', required: ['questions'], properties: { questions: {
+                    type: 'array', minItems: count, maxItems: count, items: {
+                        type: 'object', required: ['question', 'answer', 'explanation', 'options', 'mathCheck'],
+                        properties: {
+                            question: {type: 'string'}, answer: {type: 'string'}, explanation: {type: 'string'},
+                            options: {type: 'array', minItems: 4, maxItems: 4, items: {
+                                type: 'object', required: ['key', 'text'], properties: {key: {type: 'string'}, text: {type: 'string'}}
+                            }},
+                            mathCheck: {type: ['object', 'null'], properties: {
+                                kind: {type: 'string', enum: ['derivative', 'antiderivative', 'limit']},
+                                expression: {type: 'string'}, at: {type: 'number'}, side: {type: 'string', enum: ['both', 'left', 'right']}
+                            }}
+                        }
+                    }
+                }}
+            } }
         );
 
         try {
@@ -707,3 +724,4 @@ ${input}
 };
 
 module.exports = StudyPlannerContentService;
+

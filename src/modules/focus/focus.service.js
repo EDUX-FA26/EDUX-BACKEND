@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db.config');
 const { AppError } = require('../../utils/appError');
 const { askGemini } = require('../../config/gemini.config');
+const { isAiEnabled } = require('../../config/ai.config');
 const Timer = require('./focusTimer');
 const Repo = require('./focus.repository');
 const {
@@ -291,7 +292,7 @@ const FocusService = {
     };
 
     try {
-      if (!process.env.GEMINI_API_KEY) return fallback;
+      if (!isAiEnabled()) return fallback;
 
       const prompt = `Bạn là cố vấn học tập thông minh Edutrack. Dựa trên số liệu học tập thực tế của sinh viên:
 - Tổng thời gian tập trung: ${focusHours} giờ (${m.completedSessions} phiên hoàn thành, ${m.cancelledSessions} phiên bỏ dở).
@@ -307,7 +308,10 @@ Hãy đưa ra nhận xét ngắn gọn, thực tế và mang tính động viên
   "recommendation": "1 lời khuyên cụ thể, hành động được ngay"
 }`;
 
-      const aiText = await askGemini(prompt);
+      const aiText = await askGemini(prompt, { schema: {
+        type: 'object', required: ['headline', 'highlights', 'recommendation'],
+        properties: { headline: {type: 'string'}, highlights: {type: 'array', items: {type: 'string'}}, recommendation: {type: 'string'} }
+      } });
       const cleanJson = aiText.replace(/```json/g, '').replace(/```/g, '').trim();
       const parsed = JSON.parse(cleanJson);
       if (parsed.headline && parsed.highlights && parsed.recommendation) {
@@ -353,3 +357,4 @@ Hãy đưa ra nhận xét ngắn gọn, thực tế và mang tính động viên
 };
 
 module.exports = FocusService;
+

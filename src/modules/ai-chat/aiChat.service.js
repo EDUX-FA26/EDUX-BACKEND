@@ -1,5 +1,6 @@
 const AiChatRepository = require('./aiChat.repository');
-const { askGemini } = require('../../config/gemini.config');
+const { askAI } = require('../../config/gemini.config');
+const { isAiEnabled } = require('../../config/ai.config');
 
 function dateText(value) {
   if (!value) return 'chưa có ngày';
@@ -73,18 +74,20 @@ class AiChatService {
     const context = await AiChatRepository.getStudentContext(userId, schoolId);
     const directAnswer = fallbackAnswer(cleanMessage, context);
     const knownTopic = /bài tập|assignment|thông báo|notification|lớp|môn|học kỳ|semester|lịch|buổi học|flash.?card|cải thiện|cần học|tiến bộ/i.test(cleanMessage);
-    if (knownTopic || !process.env.GEMINI_API_KEY) return { answer: directAnswer, source: 'context' };
+    if (knownTopic || !isAiEnabled()) return { answer: directAnswer, source: 'context' };
 
     const compactContext = JSON.stringify(context);
     const prompt = `Bạn là trợ lý học tập EDUX cho sinh viên. Trả lời bằng tiếng Việt, tối đa 3 câu ngắn, rõ ràng. Chỉ dùng dữ liệu trong CONTEXT; nếu không có dữ liệu thì nói chưa tìm thấy và gợi ý sinh viên mở đúng mục trong hệ thống. Không bịa lịch, điểm, hạn nộp hay thông báo.\n\nCONTEXT:\n${compactContext}\n\nCÂU HỎI:\n${cleanMessage}`;
     try {
-      const answer = (await askGemini(prompt)).trim();
-      return { answer: answer || fallbackAnswer(cleanMessage, context), source: answer ? 'gemini' : 'fallback' };
+      const result = await askAI(prompt);
+      const answer = result.text.trim();
+      return { answer: answer || fallbackAnswer(cleanMessage, context), source: answer ? result.provider : 'fallback', model: result.model };
     } catch (error) {
-      console.error('[ai-chat] Gemini failed:', error.message);
+      console.error('[ai-chat] AI failed:', error.message);
       return { answer: fallbackAnswer(cleanMessage, context), source: 'fallback' };
     }
   }
 }
 
 module.exports = new AiChatService();
+

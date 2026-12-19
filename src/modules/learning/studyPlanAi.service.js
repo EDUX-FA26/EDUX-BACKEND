@@ -9,6 +9,7 @@ const { pool } = require('../../config/db.config');
 const { redis } = require('../../config/redis.config');
 const LearningRepository = require('./learning.repository');
 const StudyPlanAiProvider = require('./studyPlanAi.provider');
+const { providerCacheKey } = require('../../config/ai.config');
 const {
   sanitizeText,
   buildRuleBasedPlanInsights,
@@ -59,7 +60,7 @@ async function setCached(key, data, ttlSeconds = DEFAULT_CACHE_TTL_SEC) {
 
 const StudyPlanAiService = {
   buildCacheKey(schoolId, studentId, planId, fingerprint, locale = 'vi-VN') {
-    return `studyplan_ai:v1:${schoolId}:${studentId}:${planId}:${locale}:${fingerprint}`;
+    return `studyplan_ai:v2:${schoolId}:${studentId}:${planId}:${locale}:${providerCacheKey()}:${fingerprint}`;
   },
 
   buildPlanFingerprint(plan, days) {
@@ -188,7 +189,7 @@ const StudyPlanAiService = {
     if (!forceRefresh) {
       const cached = await getCached(cacheKey);
       if (cached) {
-        if (!isAiActive && cached.source === 'gemini') {
+        if ((!isAiActive && ['gemini', 'ollama'].includes(cached.source)) || (isAiActive && cached.source === 'rule_based')) {
           // Bỏ qua cache Gemini cũ nếu feature flag hiện đang tắt
         } else {
           return cached;
@@ -232,7 +233,7 @@ const StudyPlanAiService = {
 
         // 6. Gọi AI Provider hoặc fallback
         let insights = await StudyPlanAiProvider.generatePlanInsights(sanitizedContext);
-        let source = 'gemini';
+        let source = insights?.aiProvider || 'gemini';
 
         if (!insights) {
           insights = buildRuleBasedPlanInsights(plan, days, plan.subjectName);
@@ -244,6 +245,7 @@ const StudyPlanAiService = {
         const result = {
           planId: plan.planId,
           source,
+          model: insights.aiModel || null,
           schemaVersion: '5c-1',
           generatedAt: new Date().toISOString(),
           summary: sanitizeText(insights.summary, 320) || 'Kế hoạch học tập tuần này được phân bổ nhằm củng cố kiến thức.',
@@ -366,13 +368,13 @@ const StudyPlanAiService = {
 
     // 5. Cache key dựa trên submission fingerprint toàn diện
     const fingerprint = this.buildFeedbackFingerprint(day, submission);
-    const cacheKey = `studyplan_ai_fb:v1:${schoolId}:${studentId}:${planDayId}:${fingerprint}`;
+    const cacheKey = `studyplan_ai_fb:v2:${schoolId}:${studentId}:${planDayId}:${providerCacheKey()}:${fingerprint}`;
 
     const isAiActive = StudyPlanAiProvider.isAiEnabled();
     if (!forceRefresh) {
       const cached = await getCached(cacheKey);
       if (cached) {
-        if (!isAiActive && cached.source === 'gemini') {
+        if ((!isAiActive && ['gemini', 'ollama'].includes(cached.source)) || (isAiActive && cached.source === 'rule_based')) {
           // Bỏ qua cache Gemini cũ nếu feature flag hiện đang tắt
         } else {
           return cached;
@@ -393,7 +395,7 @@ const StudyPlanAiService = {
 
     // 7. Gọi AI Provider hoặc fallback
     let feedback = await StudyPlanAiProvider.generateDayFeedback(sanitizedFeedbackContext);
-    let source = 'gemini';
+    let source = feedback?.aiProvider || 'gemini';
 
     if (!feedback) {
       feedback = buildRuleBasedDayFeedback(day, submission);
@@ -408,6 +410,7 @@ const StudyPlanAiService = {
     const result = {
       planDayId,
       source,
+      model: feedback.aiModel || null,
       generatedAt: new Date().toISOString(),
       scoreSummary: {
         scorePercent: Number(submission.scorePercent),
@@ -425,3 +428,4 @@ const StudyPlanAiService = {
 };
 
 module.exports = StudyPlanAiService;
+

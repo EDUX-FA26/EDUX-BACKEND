@@ -46,6 +46,8 @@ function formatAdvisories(snapshots) {
       deadline_formatted: deadlineFormatted,
       dropdown_label: dropdownLabel,
       is_latest: idx === 0,
+      ai_provider: row.raw_payload?.ai_provider || null,
+      ai_model: row.raw_payload?.ai_model || null,
       mode,
       generated_at: row.generated_at ? new Date(row.generated_at).toISOString() : new Date().toISOString(),
       class_overview: {
@@ -193,7 +195,7 @@ const ClassAiAdvisorService = {
       const issueDesc = s.audit_summary || s.overall_verdict || declarationsSummary || (s.status === 'submitted' ? 'Đã nộp bài, chưa hoàn tất audit' : `Trạng thái nộp: ${s.status}`);
 
       return {
-        student_name: s.student_name || `Sinh viên ${idx + 1}`,
+        student_name: `Sinh viên ${idx + 1}`,
         transparency: s.transparency_score != null ? `${s.transparency_score}%` : null,
         risk_level: s.risk_level || null,
         pattern: s.pattern || null,
@@ -264,6 +266,7 @@ const ClassAiAdvisorService = {
       }
     }
 
+    if (!aiOutput.ai_provider) { aiOutput.ai_provider = 'rule_based'; aiOutput.ai_model = null; }
     const finalMode = aiOutput.mode || expectedMode;
 
     // 7. Lưu snapshot vào database
@@ -285,4 +288,5 @@ const ClassAiAdvisorService = {
 };
 
 module.exports = ClassAiAdvisorService;
+
 

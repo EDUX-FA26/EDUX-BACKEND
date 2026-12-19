@@ -1,4 +1,5 @@
 const ExcelJS = require('exceljs');
+const { getProvider } = require('../../config/ai.config');
 const GradingRepository = require('./grading.repository');
 const {
   evaluateRubricWithGemini,
@@ -954,8 +955,8 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
       rubricAuditStats: effectiveAuditStats,
     };
 
-    const canPartialCache = Boolean(auditData.latestVersion && auditData.submission);
-    const cachedViva = (!force && partialCachedEval?.viva_questions)
+    const canPartialCache = getProvider() === 'gemini' && Boolean(auditData.latestVersion && auditData.submission);
+    const cachedViva = (!force && getProvider() === 'gemini' && partialCachedEval?.viva_questions)
       ? (typeof partialCachedEval.viva_questions === 'string'
           ? JSON.parse(partialCachedEval.viva_questions)
           : partialCachedEval.viva_questions)
@@ -967,7 +968,7 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
         return generatePedagogicalFallbackResult(geminiParams);
       })
       .then(async (auditRes) => {
-        if (canPartialCache) {
+        if (canPartialCache && auditRes?.evaluation_status !== 'provisional') {
           const safeRisk = !isAiRequired ? 'low' : normalizeRiskLevel(
             auditRes?.risk_level || auditRes?.audit_integrity?.riskLevel || auditRes?.audit_integrity?.risk_level || 'low'
           );
@@ -1000,10 +1001,10 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
           .catch((vivaErr) => {
             console.warn(`[ART-AI] generateVivaQuestionsFromAstWithGemini thất bại (${vivaErr.status || vivaErr.message}). Dùng fallback Viva...`);
             const fb = generatePedagogicalFallbackResult(geminiParams);
-            return Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3) : [];
+            return Array.isArray(fb?.viva_questions) ? fb.viva_questions.slice(0, 3).map(q => ({ ...q, ai_provider: 'rule_based', ai_model: null })) : [];
           })
           .then(async (vivaRes) => {
-            if (canPartialCache && Array.isArray(vivaRes) && vivaRes.length > 0) {
+            if (canPartialCache && Array.isArray(vivaRes) && vivaRes.length > 0 && vivaRes.every(q => q.ai_provider !== 'rule_based')) {
               GradingRepository.saveAiEvaluation({
                 school_id: tenant.schoolId,
                 submission_id: submissionId,
@@ -1029,6 +1030,15 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
     // BƯỚC 3: CƠ CHẾ PHÒNG VỆ HẬU KỲ (BACKEND SCORING GUARDRAILS)
     result = applyScoringGuardrails(result, finalActiveRubrics, isAiRequired && !isNoAiUsed, isNoAiUsed, effectiveAuditStats);
 
+    if (result.ai_provider === 'rule_based' || result.evaluation_status === 'provisional') {
+      result.evaluation_status = 'provisional';
+      if (isAiRequired && !isNoAiUsed && result.audit_integrity) {
+        result.audit_integrity.match_percentage = null;
+        result.audit_integrity.verification_status = 'unverified';
+      }
+      result.overall_verdict = 'Kết quả dự phòng, chưa được AI xác minh. Giảng viên cần đánh giá thủ công.\n' + (result.overall_verdict || '');
+      result.ai_verdict = result.overall_verdict;
+    }
     result.no_ai_used = isNoAiUsed;
     result.no_ai_note = noAiNote;
 
@@ -1040,7 +1050,7 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
 
     // 9. Lưu kết quả snapshot vào DB để cố định, không bị tự động thay đổi điểm số khi reload
     try {
-      if (auditData.latestVersion && auditData.submission) {
+      if (result.evaluation_status !== 'provisional' && auditData.latestVersion && auditData.submission) {
         const safeRiskLevel = !isAiRequired ? 'low' : normalizeRiskLevel(
           result?.risk_level || result?.audit_integrity?.riskLevel || result?.audit_integrity?.risk_level || 'low'
         );

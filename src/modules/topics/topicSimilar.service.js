@@ -237,7 +237,16 @@ ${input}
     let response;
 
     try {
-      response = await askGemini(prompt);
+      response = await askGemini(prompt, { schema: {
+        type: 'object', required: ['questions'], properties: { questions: {
+          type: 'array', minItems: count, maxItems: count, items: {
+            type: 'object', required: ['question', 'options', 'answer', 'explanation'], properties: {
+              question: {type: 'string'}, answer: {type: 'string'}, explanation: {type: 'string'},
+              options: {type: 'array', items: {type: 'object', required: ['key', 'text'], properties: {key: {type: 'string'}, text: {type: 'string'}}}}
+            }
+          }
+        }}
+      } });
     } catch {
       fail('AI_GENERATION_FAILED', 502);
     }
@@ -264,3 +273,4 @@ ${input}
 };
 
 module.exports = TopicSimilarService;
+
