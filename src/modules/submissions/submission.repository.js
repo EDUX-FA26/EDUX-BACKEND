@@ -123,14 +123,23 @@ const SubmissionRepository = {
    * Nộp lại bài: Tạo version mới và update submission
    */
   async addSubmissionVersion(submissionId, schoolId, versionData, client = pool, extra = {}) {
-    // 1. Lấy thông tin submission hiện tại để biết latest_version_no
+    // 1. Lấy thông tin submission hiện tại và khóa dòng để tránh race condition khi tính version_no
     const { rows: subRows } = await client.query(
       `SELECT * FROM submissions WHERE id = $1 AND school_id = $2 FOR UPDATE`,
       [submissionId, schoolId]
     );
     if (subRows.length === 0) throw new Error("Submission not found");
     const submission = subRows[0];
-    const newVersionNo = submission.latest_version_no + 1;
+
+    // Luôn tính theo COALESCE(MAX(version_no), 0) + 1 của đúng submission_id để tránh trùng uk_submission_version
+    const { rows: maxVerRows } = await client.query(
+      `SELECT COALESCE(MAX(version_no), 0) AS max_ver
+       FROM submission_versions
+       WHERE submission_id = $1 AND school_id = $2`,
+      [submissionId, schoolId]
+    );
+    const newVersionNo = Number(maxVerRows[0]?.max_ver || 0) + 1;
+    const newVersionNumber = `v${newVersionNo}`;
 
     // 2. Set is_latest = false cho các version cũ
     await client.query(
@@ -138,12 +147,12 @@ const SubmissionRepository = {
       [submissionId, schoolId]
     );
 
-    // 3. Insert version mới
+    // 3. Insert version mới (kèm version_number dạng vN để nhất quán với version-smash)
     const versionQuery = `
       INSERT INTO submission_versions (
-        school_id, submission_id, assignment_id, student_id, version_no, files, note, is_latest, submitted_at
+        school_id, submission_id, assignment_id, student_id, version_no, version_number, files, note, is_latest, submitted_at
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, TRUE, NOW()
+        $1, $2, $3, $4, $5, $6, $7, $8, TRUE, NOW()
       ) RETURNING *;
     `;
     const versionValues = [
@@ -152,6 +161,7 @@ const SubmissionRepository = {
       submission.assignment_id,
       submission.student_id,
       newVersionNo,
+      newVersionNumber,
       JSON.stringify(versionData.files || []),
       versionData.note || ''
     ];
