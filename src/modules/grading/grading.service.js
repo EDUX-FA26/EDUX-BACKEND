@@ -218,8 +218,8 @@ async function extractSubmissionFiles(filesList) {
   const AdmZip = require('adm-zip');
   const fs = require('fs');
 
-  const zipFileMeta = (filesList || []).find(f => 
-    (f.name || f.filename || '').toLowerCase().endsWith('.zip') || 
+  const zipFileMeta = (filesList || []).find(f =>
+    (f.name || f.filename || '').toLowerCase().endsWith('.zip') ||
     (f.key || '').toLowerCase().endsWith('.zip')
   );
 
@@ -324,10 +324,10 @@ async function extractSubmissionFiles(filesList) {
   const standaloneFiles = standaloneLogicFiles.length > 0
     ? standaloneLogicFiles
     : (filesList || []).filter(f =>
-        !isIgnoredEntry(f.name || f.filename || f.key || '') &&
-        fallbackDocRegex.test(f.name || f.filename || f.key || '') &&
-        f.key
-      );
+      !isIgnoredEntry(f.name || f.filename || f.key || '') &&
+      fallbackDocRegex.test(f.name || f.filename || f.key || '') &&
+      f.key
+    );
 
   if (standaloneFiles.length > 0) {
     try {
@@ -352,7 +352,7 @@ async function extractSubmissionFiles(filesList) {
               if (docXml) {
                 text = docXml.getData().toString('utf-8').replace(/<w:p[^>]*>/g, '\n').replace(/<[^>]+>/g, '').trim();
               }
-            } catch (e) {}
+            } catch (e) { }
           } else {
             text = buffer.toString('utf-8');
           }
@@ -945,7 +945,7 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
     let oralExamLogs = '';
     if (Array.isArray(clientContext.oralExamLogs) && clientContext.oralExamLogs.length > 0) {
       // Bỏ qua nếu là mock data cũ
-      const isLegacyMock = clientContext.oralExamLogs.some(l => 
+      const isLegacyMock = clientContext.oralExamLogs.some(l =>
         (l.question && (l.question.includes('MongoDB') || l.question.includes('HttpOnly') || l.question.includes('SeaweedFS')))
       );
       if (!isLegacyMock) {
@@ -981,12 +981,12 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
     const finalActiveRubrics = activeRubrics.length > 0
       ? activeRubrics
       : [
-          { index: 1, criterion_key: 'DECOMPOSITION', criteria_name: 'Decomposition', weight_percent: 20, max_score: 2.0 },
-          { index: 2, criterion_key: 'PATTERN_RECOGNITION', criteria_name: 'Pattern Recognition', weight_percent: 20, max_score: 2.0 },
-          { index: 3, criterion_key: 'ABSTRACTION', criteria_name: 'Abstraction', weight_percent: 25, max_score: 2.5 },
-          { index: 4, criterion_key: 'ALGORITHMIC_THINKING', criteria_name: 'Algorithmic Thinking', weight_percent: 25, max_score: 2.5 },
-          { index: 5, criterion_key: 'REFLECTION', criteria_name: 'Reflection', weight_percent: 10, max_score: 1.0 },
-        ];
+        { index: 1, criterion_key: 'DECOMPOSITION', criteria_name: 'Decomposition', weight_percent: 20, max_score: 2.0 },
+        { index: 2, criterion_key: 'PATTERN_RECOGNITION', criteria_name: 'Pattern Recognition', weight_percent: 20, max_score: 2.0 },
+        { index: 3, criterion_key: 'ABSTRACTION', criteria_name: 'Abstraction', weight_percent: 25, max_score: 2.5 },
+        { index: 4, criterion_key: 'ALGORITHMIC_THINKING', criteria_name: 'Algorithmic Thinking', weight_percent: 25, max_score: 2.5 },
+        { index: 5, criterion_key: 'REFLECTION', criteria_name: 'Reflection', weight_percent: 10, max_score: 1.0 },
+      ];
 
     // 8. Gọi 1 lần duy nhất Gemini (Audit + 3 câu Viva) với hard budget 8500ms; quá hạn hoặc lỗi -> fallback ngay
     const effectiveAuditStats = hasAiInteractionsInDb && rubricAuditStats.declaredAiCount === 0
@@ -1100,7 +1100,11 @@ Sinh 3–5 câu hỏi vấn đáp Viva để giảng viên phỏng vấn kiểm 
               status: 'pending_review',
             });
             if (savedTopics && savedTopics.length > 0) {
-              result.recommended_topics = savedTopics;
+              result.recommended_topics =
+                await GradingRepository.getReviewTopicsBySubmission(
+                  submissionId,
+                  tenant.schoolId
+                );
             }
             console.log(`[ART-AI] Saved ${savedTopics.length} recommended review topics (pending_review) for submission ${submissionId}`);
           } catch (rErr) {
