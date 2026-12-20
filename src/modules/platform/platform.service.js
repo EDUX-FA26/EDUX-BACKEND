@@ -409,7 +409,7 @@ const PlatformService = {
     return invitation;
   },
 
-  async acceptInvitation({ rawToken, userId, fullName, password }) {
+  async acceptInvitation({ rawToken, userId, fullName }) {
     if (typeof rawToken !== "string" || !/^[a-f0-9]{64}$/.test(rawToken)) {
       const err = new Error("Token is required");
       err.status = 400;
@@ -419,16 +419,26 @@ const PlatformService = {
     const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
     let passwordHash;
     if (!userId) {
-      if (typeof fullName !== "string" || !fullName.trim() || fullName.length > 150 ||
-          typeof password !== "string" || password.length < 8 || Buffer.byteLength(password, "utf8") > 72) {
-        throw campusService.failure(400, "Enter your name and a password of 8 to 72 bytes");
+      if (typeof fullName !== "string" || !fullName.trim() || fullName.length > 150) {
+        throw campusService.failure(400, "Enter your name (maximum 150 characters)");
       }
       await this.verifyInvitation(rawToken);
-      passwordHash = await bcrypt.hash(password, 12);
+      // The invitation proves email ownership for a newly created account only.
+      passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 12);
     }
     const invitation = await platformRepository.acceptInvitation({ tokenHash, userId, fullName, passwordHash });
 
+    // Membership is already committed. A session outage must not prompt a token replay.
+    let session;
+    if (invitation.createdUser) {
+      try {
+        session = await require("../auth/auth.service").createSession(invitation.createdUser);
+      } catch (error) {
+        console.warn("[Campus] Sign-in unavailable", error.code || error.name);
+      }
+    }
     return {
+      session,
       schoolId: invitation.school_id,
       schoolName: invitation.school_name,
       schoolCode: invitation.school_code,

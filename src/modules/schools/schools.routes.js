@@ -328,7 +328,6 @@ function createSchoolsRouter({ authenticate }) {
                 ),
                 pool.query(
                     `SELECT s.proposed_plan_id, s.requires_service_activation, s.status, s.setup_completed,
-                            (to_jsonb(s)->>'projected_student_count')::int AS projected_student_count,
                             u.email AS manager_email, profile.full_name AS manager_name
                      FROM public.schools s
                      LEFT JOIN public.school_manager_assignments sma ON sma.school_id = s.id AND sma.ended_at IS NULL
@@ -339,14 +338,11 @@ function createSchoolsRouter({ authenticate }) {
                 ),
             ]);
             const campusInfo = campus.rows[0];
-            const firstActivation = campusInfo?.requires_service_activation && !usage.subscription_id;
 
             return res.json({
                 success: true,
                 data: {
-                    plans: firstActivation && !campusInfo.projected_student_count
-                        ? plansRes.rows.filter((plan) => plan.id === campusInfo.proposed_plan_id)
-                        : plansRes.rows,
+                    plans: plansRes.rows,
                     campus: campusInfo,
                     usage,
                     transactions: historyRes.rows,
