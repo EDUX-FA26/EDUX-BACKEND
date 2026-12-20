@@ -641,6 +641,7 @@ const PlatformRepository = {
       }
 
       const email = invitation.recipient_email.toLowerCase();
+      let createdUser;
       if (userId) {
         const { rowCount } = await client.query(
           `SELECT 1 FROM public.users u WHERE u.id = $1 AND u.is_active AND lower(u.email) = $2
@@ -652,11 +653,12 @@ const PlatformRepository = {
           `INSERT INTO public.users (email, username, password_hash, role, is_active)
            SELECT $1::varchar, $2::varchar, $3::varchar, 'admin', TRUE
            WHERE NOT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = $1::varchar)
-           ON CONFLICT DO NOTHING RETURNING id`,
+           ON CONFLICT DO NOTHING RETURNING id, email, username, role, is_active`,
           [email, `admin-${randomUUID().replaceAll("-", "").slice(0, 16)}`, passwordHash]
         );
         if (!rows.length) throw failure(409, "INVITATION_ACCOUNT_LOGIN_REQUIRED");
-        userId = rows[0].id;
+        createdUser = rows[0];
+        userId = createdUser.id;
         await client.query(
           "INSERT INTO public.user_profiles (user_id, full_name) VALUES ($1, $2)",
           [userId, fullName.trim()]
@@ -687,7 +689,7 @@ const PlatformRepository = {
       await audit(client, { actorId: userId, actorRole: "school_admin" }, "INVITATION_ACCEPTED", "school",
         invitation.school_id, { invitationId: invitation.id });
       await client.query("COMMIT");
-      return { ...invitation, user_id: userId, school_name: campuses[0].name, school_code: campuses[0].code };
+      return { ...invitation, createdUser, user_id: userId, school_name: campuses[0].name, school_code: campuses[0].code };
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;

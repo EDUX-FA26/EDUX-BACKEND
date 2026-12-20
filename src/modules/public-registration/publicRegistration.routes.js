@@ -65,7 +65,7 @@ router.get("/campus-invitations", async (req, res, next) => {
 router.post("/campus-invitations", async (req, res, next) => {
   try {
     const data = await platformService.acceptInvitation({
-      rawToken: req.body?.token, fullName: req.body?.fullName, password: req.body?.password,
+      rawToken: req.body?.token, fullName: req.body?.fullName,
     });
     return res.status(201).json({ success: true, data });
   } catch (error) { return next(error); }

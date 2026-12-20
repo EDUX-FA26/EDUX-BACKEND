@@ -60,7 +60,7 @@ class AuthService {
       throw error;
     }
 
-    return this._createSession(user);
+    return this.createSession(user);
   }
 
   async googleLogin(credential) {
@@ -79,7 +79,7 @@ class AuthService {
       throw error;
     }
 
-    return this._createSession(user);
+    return this.createSession(user);
   }
 
   async _verifyGoogleCredential(credential) {
@@ -143,7 +143,7 @@ class AuthService {
   }
 
 
-  async _createSession(user) {
+  async createSession(user) {
     if (!user?.id || !user.is_active) {
       const error = new Error("ACCOUNT_INACTIVE");
       error.status = 403;

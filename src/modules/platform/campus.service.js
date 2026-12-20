@@ -12,7 +12,6 @@ const campusInput = z.object({
 });
 const campusCreationInput = campusInput.extend({
   representativeEmail: z.string().trim().toLowerCase().email().max(255),
-  projectedStudentCount: z.coerce.number().int().min(1).max(10000000),
 });
 const proposalInput = z.object({
   planId: z.string().trim().min(1).max(50),
@@ -93,12 +92,12 @@ async function createCampus(body, actor) {
     const { rows } = await client.query(
       `INSERT INTO public.schools
          (code, name, slug, status, provisioning_source, fpt_approved_at, requires_service_activation,
-          deployment_representative_email, onboarding_admin_email, projected_student_count)
+          deployment_representative_email, onboarding_admin_email)
        SELECT $1::varchar, $2::varchar, $3::varchar, 'pending_setup', 'manager_created', now(), true,
-              $4::varchar, $4::varchar, $5::integer
+              $4::varchar, $4::varchar
        WHERE NOT EXISTS (SELECT 1 FROM public.schools WHERE upper(code) = $1::varchar)
-       ON CONFLICT DO NOTHING RETURNING id, code, name, status, deployment_representative_email, projected_student_count`,
-      [input.code, input.name, input.code.toLowerCase(), input.representativeEmail, input.projectedStudentCount]
+       ON CONFLICT DO NOTHING RETURNING id, code, name, status, deployment_representative_email`,
+      [input.code, input.name, input.code.toLowerCase(), input.representativeEmail]
     );
     const school = rows[0];
     if (!school) throw failure(409, "Campus code already exists");

@@ -5,6 +5,14 @@ const { createHmac } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const AdmZip = require("adm-zip");
+function readDocument(attachment) {
+  assert.match(attachment.filename, /\.docx$/);
+  const zip = new AdmZip(Buffer.from(attachment.content, "base64"));
+  assert.match(zip.readAsText("[Content_Types].xml"), /wordprocessingml.document.main/);
+  assert.match(zip.readAsText("_rels/.rels"), /word\/document.xml/);
+  return zip.readAsText("word/document.xml");
+}
 const { buildCampusInvitationEmail } = require("../src/modules/platform/campusInvitationEmail");
 
 test("Campus invitation renders detailed HTML, plaintext and a contract without the verification token", () => {
@@ -29,9 +37,11 @@ test("Campus invitation renders detailed HTML, plaintext and a contract without 
     assert.match(text, /Người dùng/);
     assert.match(text, /15:00/);
   }
-  const draft = Buffer.from(mail.attachments[0].content, "base64").toString("utf8");
-  assert.match(draft, /500 sinh viên/);
-  assert.match(draft, /Điều kiện tiếp nhận/);
+  const draft = readDocument(mail.attachments[0]);
+  assert.match(draft, /Cơ sở &lt;Miền Bắc&gt;/);
+  assert.match(draft, /Dự thảo hợp đồng quản lý cơ sở/);
+  assert.doesNotMatch(draft, /500 sinh viên/);
+  assert.doesNotMatch(mail.message, /nhập họ tên và đặt mật khẩu/);
   assert.doesNotMatch(draft, /fixture-verification-token/);
 
   const legacy = buildCampusInvitationEmail({
@@ -211,13 +221,14 @@ test("Private campus lifecycle over HTTP and PostgreSQL", {
   await request("/platform/schools", { actor: manager, method: "POST", status: 403 });
   const create = (code, representativeEmail) => request("/platform/schools", {
     actor: root, method: "POST", status: 201,
-    body: { code, name: `Campus ${code}`, address: "Test address", representativeEmail, projectedStudentCount: 500 },
+    body: { code, name: `Campus ${code}`, address: "Test address", representativeEmail },
   });
   const campus = await create("TEST-FPT-A", "admin@example.test");
   assert.equal(campus.verification.emailSent, true);
   assert.match(emails.at(-1).message, /Thỏa thuận triển khai/);
   assert.doesNotMatch(emails.at(-1).message, /\/onboarding\?/);
-  assert.match(Buffer.from(emails.at(-1).attachments[0].content, "base64").toString("utf8"), /THỎA THUẬN TRIỂN KHAI/);
+  assert.match(readDocument(emails.at(-1).attachments[0]), /Thỏa thuận triển khai cơ sở/);
+  assert.doesNotMatch(emails.at(-1).message, /sinh viên dự kiến/);
   const tokenFromMail = () => emails.at(-1).message.match(/#token=([a-f0-9]{64})/)[1];
   const initialToken = tokenFromMail();
   const unrelated = await create("TEST-FPT-B", "representative@example.test");
@@ -230,6 +241,7 @@ test("Private campus lifecycle over HTTP and PostgreSQL", {
   for (const actor of [undefined, root, manager]) {
     const view = await preview(initialToken, 200, actor);
     assert.equal(view.campus.code, "TEST-FPT-A");
+    assert.equal(Object.hasOwn(view.campus, "projectedStudentCount"), false);
     assert.equal(view.campus.representativeEmail, "admin@example.test");
     assert.ok(view.agreement.vi.length && view.agreement.en.length);
     assert.equal(view.status, "pending");
@@ -308,7 +320,7 @@ test("Private campus lifecycle over HTTP and PostgreSQL", {
   assert.equal(recovered.emailSent, true);
   const newAccountToken = emails.at(-1).message.match(/\/onboarding\?token=([a-f0-9]{64})/)[1];
   await request("/public/campus-invitations", {
-    method: "POST", status: 201, body: { token: newAccountToken, fullName: "New School Admin", password: "test-password-long" },
+    method: "POST", status: 201, body: { token: newAccountToken, fullName: "New School Admin" },
   });
   const { rows: [newCampusAdmin] } = await pool.query(
     `SELECT u.email, sm.role FROM public.school_memberships sm
@@ -383,7 +395,7 @@ test("Private campus lifecycle over HTTP and PostgreSQL", {
   });
   await checkout({ ...reviewed, reviewed_price: 1 }, 409);
   await pool.query("UPDATE subscription_plans SET student_limit = 499 WHERE id = 'basic'");
-  await checkout({ ...reviewed, reviewed_student_limit: 499 }, 409);
+  await checkout(reviewed, 409); // The displayed limit changed before checkout.
   await pool.query("UPDATE subscription_plans SET student_limit = 500 WHERE id = 'basic'");
   await request(`${scope}/proposal`, { actor: manager, method: "PATCH", body: { planId: "standard" } });
   const order = await checkout(reviewed, 201);

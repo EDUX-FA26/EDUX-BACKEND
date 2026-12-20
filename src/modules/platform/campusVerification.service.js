@@ -7,17 +7,19 @@ const { issueSchoolAdminInvitation, sendSchoolAdminInvitation } = require("./cam
 const { audit, failure, lockCampus } = require("./campus.service");
 const { emitCreatedNotifications } = require("../notifications/notifications.realtime");
 
+const campusDocument = require("./campusDocument");
+
 const agreement = {
-  version: "2026-12-campus-v2",
+  version: "2026-12-campus-v3",
   vi: [
-    "Đại diện cơ sở xác nhận mã, tên, địa chỉ, email liên hệ và quy mô sinh viên dự kiến trong hồ sơ là chính xác.",
+    "Đại diện cơ sở xác nhận mã, tên, địa chỉ, email quản trị cố định trong hồ sơ là chính xác.",
     "Cơ sở đồng ý để EDUX tiếp tục triển khai. EDUX gửi lời mời School Admin đến chính email đại diện. School Admin hoàn tất hồ sơ và chọn gói theo số lượng sinh viên. Superadmin có thể phân công Manager hỗ trợ cơ sở.",
-    "Xác nhận triển khai không tạo tài khoản, không phát sinh thanh toán và không kích hoạt dịch vụ. School Admin xem và chấp thuận điều khoản dịch vụ riêng khi chọn gói.",
+    "Xác nhận triển khai không tạo tài khoản, không phát sinh thanh toán và không kích hoạt dịch vụ. Quyền quản lý chỉ mở sau khi hoàn tất hồ sơ, chấp thuận điều khoản gói và thanh toán thành công qua PayOS.",
   ],
   en: [
-    "The campus representative confirms that the campus code, name, address, representative email and projected student count are accurate.",
+    "The campus representative confirms that the campus code, name, address, and permanent administrator email are accurate.",
     "The campus agrees to proceed with deployment. EDUX sends the School Admin invitation to the same representative email. The School Admin completes setup and selects a plan based on student capacity. A Superadmin can assign a Manager to support the campus.",
-    "Deployment confirmation does not create an account, initiate payment or activate the service. The School Admin reviews and accepts separate service terms when choosing a plan.",
+    "Deployment confirmation does not create an account, initiate payment or activate the service. Management access requires a completed profile, acceptance of plan terms and confirmed payment via PayOS.",
   ],
 };
 
@@ -86,7 +88,6 @@ async function sendVerification(schoolId, actor) {
     const campus = {
       code: school.code, name: school.name, address: settings?.address ?? null,
       representativeEmail: school.deployment_representative_email,
-      projectedStudentCount: school.projected_student_count,
     };
     await client.query(
       `UPDATE public.campus_verifications SET revoked_at = now()
@@ -113,7 +114,6 @@ async function sendVerification(schoolId, actor) {
         `Mã cơ sở: ${campus.code}`,
         `Địa chỉ: ${campus.address || "—"}`,
         `Email đại diện: ${campus.representativeEmail}`,
-        `Quy mô sinh viên dự kiến: ${campus.projectedStudentCount}`,
         "",
         `Thỏa thuận triển khai · ${agreement.version}`,
         ...agreement.vi.map((paragraph, index) => `${index + 1}. ${paragraph}`),
@@ -126,16 +126,11 @@ async function sendVerification(schoolId, actor) {
         "Trân trọng,",
         "Đội ngũ EDUX",
       ].join("\n"),
-      attachments: [{
-        filename: `EDUX-thoa-thuan-trien-khai-${campus.code}.txt`,
-        content: Buffer.from([
-          `DỰ THẢO THỎA THUẬN TRIỂN KHAI • ${agreement.version}`, "",
-          `Cơ sở: ${campus.name} (${campus.code})`, `Địa chỉ: ${campus.address || "—"}`,
-          `Email School Admin: ${campus.representativeEmail}`, `Số sinh viên dự kiến: ${campus.projectedStudentCount}`, "",
-          ...agreement.vi.map((paragraph, index) => `${index + 1}. ${paragraph}`),
-          "", "Hạn mức, giá, chu kỳ và điều khoản dịch vụ được xác nhận trên EDUX tại bước chọn gói; thanh toán qua PayOS.",
-        ].join("\r\n"), "utf8").toString("base64"),
-      }],
+      attachments: [campusDocument({
+        kind: "verification", code: campus.code, title: "Thỏa thuận triển khai cơ sở", reference: agreement.version,
+        name: campus.name, address: campus.address, email: campus.representativeEmail,
+        sections: agreement.vi.map((body, i) => [["Thông tin cơ sở", "Phạm vi triển khai", "Điều kiện kích hoạt"][i], body]),
+      })],
     });
     emailSent = true;
   } catch (error) {

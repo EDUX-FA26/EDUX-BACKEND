@@ -227,10 +227,7 @@ async function createCheckoutForSchoolSubscription({
     if (amount <= 0) throw failure(400, "This billing cycle is unavailable");
     const usage = await getSchoolSubscriptionUsage(client, schoolId);
     const firstActivation = school.requires_service_activation && !usage.subscription_id;
-    if (firstActivation && !school.projected_student_count && school.proposed_plan_id !== planId) {
-      throw failure(409, "The first payment must use the plan proposed for this campus");
-    }
-    const minimumStudents = Math.max(usage.active_students, school.projected_student_count || 0);
+    const minimumStudents = Number(usage.active_students || 0);
     if (plan.student_limit !== null && minimumStudents > plan.student_limit) {
       throw failure(409, "The selected plan cannot accommodate the current students");
     }

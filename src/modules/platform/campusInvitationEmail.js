@@ -1,5 +1,7 @@
 "use strict";
 
+const campusDocument = require("./campusDocument");
+
 function escapeHtml(value) {
   const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   return String(value).replace(/[&<>"']/g, (character) => entities[character]);
@@ -18,22 +20,19 @@ function buildCampusInvitationEmail({ school, invitation, clientUrl, rawToken, d
     timeStyle: "short",
     timeZone: "Asia/Ho_Chi_Minh",
   }).format(new Date(invitation.expires_at));
-  const includeDraft = Boolean(school.requires_service_activation || school.projected_student_count);
+  const includeDraft = Boolean(school.requires_service_activation || deploymentConfirmation);
   const details = [
     ["Cơ sở", school.name],
     ["Mã cơ sở", school.code],
     ["Địa chỉ", school.address || "Cập nhật trong hồ sơ cơ sở"],
     ["Email quản trị", email],
-    ...(school.projected_student_count
-      ? [["Quy mô dự kiến", `${Number(school.projected_student_count).toLocaleString("vi-VN")} sinh viên`]]
-      : []),
   ];
   const introduction = deploymentConfirmation
     ? `EDUX đã xác nhận triển khai cơ sở lúc ${deploymentConfirmation.time} (giờ Việt Nam), theo thỏa thuận phiên bản ${deploymentConfirmation.version}. Hãy tiếp nhận quyền School Admin bằng địa chỉ email trong thư này, đăng nhập để hoàn tất hồ sơ rồi chọn gói theo số lượng sinh viên. Dịch vụ sẽ được kích hoạt sau khi PayOS xác nhận thanh toán.`
     : "Bạn được mời tiếp nhận vai trò Quản trị viên cơ sở (School Admin) trên EDUX. Quyền quản trị trong lời mời áp dụng cho cơ sở dưới đây.";
   const deadline = `Liên kết dùng một lần và hết hạn lúc ${expiry} (giờ Việt Nam). Giữ liên kết riêng tư. Nếu liên kết hết hạn, hãy nhờ người gửi cấp lại lời mời.`;
   const steps = [
-    ["Xác minh và tiếp nhận", "Mở liên kết trong email. Nếu email đã có tài khoản EDUX, đăng nhập bằng đúng email nhận lời mời rồi xác nhận tiếp nhận. Nếu chưa có tài khoản, nhập họ tên và đặt mật khẩu theo hướng dẫn."],
+    ["Xác minh và tiếp nhận", "Mở liên kết trong email. Nếu email đã có tài khoản EDUX, đăng nhập bằng đúng email nhận lời mời rồi xác nhận tiếp nhận. Nếu đây là lần đầu sử dụng, nhập họ tên và tiếp nhận để đăng nhập ngay. Lần sau, dùng Google với email được hỗ trợ hoặc chọn Quên mật khẩu để thiết lập mật khẩu qua email."],
     ["Chọn cơ sở và thiết lập hồ sơ", "Đăng nhập EDUX và chọn đúng cơ sở nếu tài khoản quản lý nhiều cơ sở. Tại màn hình thiết lập, kiểm tra địa chỉ, email liên hệ và bổ sung thông tin cơ sở trước khi lưu."],
     ["Xem điều khoản và kích hoạt gói", "Vào Hồ sơ trường để xem gói và tình trạng dịch vụ. Nếu cơ sở đang chờ kích hoạt, chọn gói đủ hạn mức sinh viên và chu kỳ tháng hoặc năm. Đọc điều khoản, kiểm tra số tiền, chấp thuận rồi thanh toán trên PayOS. Quay lại Hồ sơ trường để kiểm tra trạng thái xác nhận."],
     ["Bắt đầu quản trị trên EDUX", "Khi dịch vụ đã hoạt động, dùng menu Người dùng để quản lý sinh viên và giảng viên, Học kỳ và Môn học để chuẩn bị danh mục, Lớp học để tạo lớp và phân công. Có thể xem Báo cáo, gửi Thông báo và liên hệ hỗ trợ trong Hồ sơ trường."],
@@ -97,31 +96,17 @@ function buildCampusInvitationEmail({ school, invitation, clientUrl, rawToken, d
 </table>
 </body></html>`;
 
-  const draft = includeDraft ? [
-    "EDUX",
-    "DỰ THẢO HỢP ĐỒNG KHỞI TẠO VÀ QUẢN LÝ CƠ SỞ",
-    "",
-    `Mã tham chiếu hồ sơ: ${school.id}`,
-    ...details.map(([label, value]) => `${label}: ${value}`),
-    "",
-    "1. Phạm vi bàn giao",
-    introduction,
-    "School Admin tiếp nhận hồ sơ và sử dụng các quyền được cấp để quản lý người dùng, học kỳ, môn học và lớp học thuộc cơ sở.",
-    "",
-    "2. Điều kiện tiếp nhận",
-    "Xác minh email nhận lời mời, đăng nhập bằng tài khoản tương ứng và hoàn tất thông tin cơ sở.",
-    "",
-    "3. Gói dịch vụ và thanh toán",
-    "Tên gói, hạn mức, giá và chu kỳ được hiển thị trên EDUX tại bước chọn gói. School Admin kiểm tra và chấp thuận phiên bản điều khoản hiển thị trước khi thanh toán qua PayOS.",
-    "",
-    "4. Kích hoạt, theo dõi và gia hạn",
-    "EDUX ghi nhận thanh toán sau khi PayOS xác nhận. Trong Hồ sơ trường, School Admin có thể xem gói, hạn dùng, điều khoản đã chấp thuận, lịch sử thanh toán và các lựa chọn gia hạn hoặc nâng cấp.",
-    "",
-    "5. Liên hệ hỗ trợ",
-    support,
-    "",
-    "Trạng thái hồ sơ: dự thảo bàn giao. Thông tin gói và thanh toán được xác nhận qua EDUX.",
-  ].join("\r\n") : null;
+  const draft = includeDraft && campusDocument({
+    code: school.code, name: school.name, address: school.address, email,
+    title: "Dự thảo hợp đồng quản lý cơ sở", reference: deploymentConfirmation?.version || school.code,
+    sections: [
+      ["Phạm vi bàn giao", introduction],
+      ["Tài khoản quản trị", "Quyền quản trị chỉ áp dụng cho cơ sở ghi trên hồ sơ. Người nhận sử dụng đúng email được mời và bảo mật liên kết tiếp nhận."],
+      ["Gói dịch vụ", "Kiểm tra hạn mức sinh viên, giá, chu kỳ và điều khoản của gói trước khi chấp thuận trên EDUX. Xác nhận triển khai chưa phát sinh phí."],
+      ["Thanh toán và sử dụng", "Sau khi PayOS xác nhận thanh toán, cơ sở được quản lý người dùng, lớp học và đào tạo trong thời hạn gói. Theo dõi hiệu lực, lịch sử giao dịch và gia hạn tại Hồ sơ trường."],
+      ["Hỗ trợ", support],
+    ],
+  });
 
   return {
     to: email,
@@ -130,10 +115,7 @@ function buildCampusInvitationEmail({ school, invitation, clientUrl, rawToken, d
       : `[EDUX] Bàn giao quyền quản trị cơ sở ${school.name}`,
     message,
     html,
-    ...(draft ? { attachments: [{
-      filename: `EDUX-hop-dong-khoi-tao-${school.code}.txt`,
-      content: Buffer.from(draft, "utf8").toString("base64"),
-    }] } : {}),
+    ...(draft ? { attachments: [draft] } : {}),
   };
 }
 
